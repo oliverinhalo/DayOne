@@ -1,3 +1,29 @@
+# DayOne 2.3
+
+## The overlay stays where you put it
+
+A stray drag while **Move overlay** was on could shift the reference photo out of
+alignment, and the only way back was guessing. Three fixes:
+
+- **Lock the overlay in place** - in the overlay sheet on the capture screen and in
+  Settings -> Overlay & guides. While it's locked, no drag or pinch moves or resizes the
+  overlay, the size slider is disabled, and the move button becomes a padlock that only
+  unlocks. The capture screen's pinch still zooms the camera as before.
+- **Locking remembers the position**, so there is always one to go back to.
+  **Save position** / **Restore saved** sit next to it for the times you want to try
+  something and come back.
+- **Undo** appears while you're adjusting, next to **Lock here**, and puts the overlay
+  back exactly where it was when you started adjusting.
+
+The overlay's offset and size are now printed as numbers ("+4%, -7%, 112% size"), so a
+position you like can be written down and dialled back in by hand.
+
+Nothing about this changes stored data: the new preferences are additive with defaults,
+and Room's identity hash is unchanged, so 2.3 installs over 2.2 keeping every project,
+photo, note and streak.
+
+---
+
 # DayOne 2.2
 
 ## Photos that were only inside the app

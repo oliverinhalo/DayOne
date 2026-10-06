@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Code
@@ -35,12 +36,15 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Gavel
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.RestorePage
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.CircularProgressIndicator
@@ -247,9 +251,18 @@ private fun cameraSummary(s: AppSettings): String = buildList {
 
 private fun overlaySummary(s: AppSettings): String = buildList {
     add(if (s.ghostMode == GhostMode.OFF) "Overlay off" else "${s.ghostMode.label} at ${(s.ghostAlpha * 100).toInt()}%")
+    if (s.ghostLocked) add("position locked")
     if (s.gridMode != GridMode.NONE) add(s.gridMode.label.lowercase())
     if (s.faceLight) add("face light on")
 }.joinToString("  •  ")
+
+/** Overlay offset as a readable pair, so a good position can be noted down. */
+private fun offsetSummary(dx: Float, dy: Float): String {
+    if (dx == 0f && dy == 0f) return "the centre"
+    val x = (dx * 100).toInt()
+    val y = (dy * 100).toInt()
+    return "${if (x >= 0) "+" else ""}$x%, ${if (y >= 0) "+" else ""}$y%"
+}
 
 private fun remindersSummary(s: AppSettings): String =
     "New projects: ${formatMinuteOfDay(s.defaultReminderMinuteOfDay)}  •  ${Weekdays.label(s.defaultActiveDaysMask)}"
@@ -507,7 +520,80 @@ private fun OverlaySection(settings: AppSettings, viewModel: SettingsViewModel) 
             valueLabel = "${(settings.ghostScale * 100).toInt()}%",
             value = settings.ghostScale,
             range = 0.4f..3f,
+            enabled = !settings.ghostLocked,
             onValueChange = { value -> viewModel.update { it.copy(ghostScale = value) } }
+        )
+    }
+
+    SectionHeader("Overlay position")
+    SettingsCard {
+        SwitchRow(
+            title = "Lock the overlay in place",
+            subtitle = "Drag and pinch on the capture screen can't move or resize it",
+            checked = settings.ghostLocked,
+            icon = if (settings.ghostLocked) Icons.Default.Lock else Icons.Default.LockOpen
+        ) { value ->
+            viewModel.update { s ->
+                if (value) {
+                    // Locking records the position, so there is always something to go back to.
+                    s.copy(
+                        ghostLocked = true,
+                        ghostSavedScale = s.ghostScale,
+                        ghostSavedOffsetX = s.ghostOffsetX,
+                        ghostSavedOffsetY = s.ghostOffsetY,
+                        hasSavedGhostPosition = true
+                    )
+                } else {
+                    s.copy(ghostLocked = false)
+                }
+            }
+        }
+        SettingRow(
+            title = "Save this position",
+            subtitle = "Remember where the overlay is now",
+            icon = Icons.Default.BookmarkAdd,
+            enabled = !settings.ghostLocked,
+            onClick = {
+                viewModel.update { s ->
+                    s.copy(
+                        ghostSavedScale = s.ghostScale,
+                        ghostSavedOffsetX = s.ghostOffsetX,
+                        ghostSavedOffsetY = s.ghostOffsetY,
+                        hasSavedGhostPosition = true
+                    )
+                }
+            }
+        )
+        SettingRow(
+            title = "Restore the saved position",
+            subtitle = if (settings.hasSavedGhostPosition) {
+                "Back to ${offsetSummary(settings.ghostSavedOffsetX, settings.ghostSavedOffsetY)}" +
+                    " at ${(settings.ghostSavedScale * 100).toInt()}%"
+            } else {
+                "Nothing saved yet"
+            },
+            icon = Icons.Default.Restore,
+            enabled = settings.hasSavedGhostPosition && !settings.ghostLocked,
+            onClick = {
+                viewModel.update { s ->
+                    s.copy(
+                        ghostScale = s.ghostSavedScale,
+                        ghostOffsetX = s.ghostSavedOffsetX,
+                        ghostOffsetY = s.ghostSavedOffsetY
+                    )
+                }
+            }
+        )
+        SettingRow(
+            title = "Centre the overlay",
+            subtitle = "Back to the middle at 100% - currently " +
+                "${offsetSummary(settings.ghostOffsetX, settings.ghostOffsetY)}, " +
+                "${(settings.ghostScale * 100).toInt()}%",
+            icon = Icons.Default.Replay,
+            enabled = !settings.ghostLocked,
+            onClick = {
+                viewModel.update { it.copy(ghostScale = 1f, ghostOffsetX = 0f, ghostOffsetY = 0f) }
+            }
         )
     }
 

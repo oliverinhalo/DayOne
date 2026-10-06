@@ -72,6 +72,17 @@ data class AppSettings(
     val ghostScale: Float = 1.0f,
     val ghostOffsetX: Float = 0f,
     val ghostOffsetY: Float = 0f,
+    /**
+     * When on, no drag or pinch can move or resize the overlay. Lining the shot up takes
+     * a fraction of a second; knocking a tuned overlay out of place by brushing the
+     * screen costs every photo after it, so the position is lockable.
+     */
+    val ghostLocked: Boolean = false,
+    /** A position saved on purpose, so a stray drag is always recoverable. */
+    val ghostSavedScale: Float = 1.0f,
+    val ghostSavedOffsetX: Float = 0f,
+    val ghostSavedOffsetY: Float = 0f,
+    val hasSavedGhostPosition: Boolean = false,
     val gridMode: GridMode = GridMode.THIRDS,
     val showFaceGuide: Boolean = true,
     /** Size of the head-guide oval relative to the crop frame, independent of the crop. */
@@ -178,6 +189,11 @@ class SettingsRepository(context: Context) {
             ghostScale = prefs.getFloat(K_GHOST_SCALE, prefs.getFloat(LEGACY_ZOOM, d.ghostScale)),
             ghostOffsetX = prefs.getFloat(K_GHOST_DX, d.ghostOffsetX),
             ghostOffsetY = prefs.getFloat(K_GHOST_DY, d.ghostOffsetY),
+            ghostLocked = prefs.getBoolean(K_GHOST_LOCK, d.ghostLocked),
+            ghostSavedScale = prefs.getFloat(K_GHOST_SAVED_SCALE, d.ghostSavedScale),
+            ghostSavedOffsetX = prefs.getFloat(K_GHOST_SAVED_DX, d.ghostSavedOffsetX),
+            ghostSavedOffsetY = prefs.getFloat(K_GHOST_SAVED_DY, d.ghostSavedOffsetY),
+            hasSavedGhostPosition = prefs.getBoolean(K_GHOST_SAVED_SET, d.hasSavedGhostPosition),
             gridMode = enumOf(prefs.getString(K_GRID, null), GridMode.entries, d.gridMode),
             showFaceGuide = prefs.getBoolean(K_FACE_GUIDE, d.showFaceGuide),
             faceGuideScale = prefs.getFloat(K_FACE_GUIDE_SCALE, d.faceGuideScale),
@@ -219,6 +235,11 @@ class SettingsRepository(context: Context) {
             .putFloat(K_GHOST_SCALE, s.ghostScale)
             .putFloat(K_GHOST_DX, s.ghostOffsetX)
             .putFloat(K_GHOST_DY, s.ghostOffsetY)
+            .putBoolean(K_GHOST_LOCK, s.ghostLocked)
+            .putFloat(K_GHOST_SAVED_SCALE, s.ghostSavedScale)
+            .putFloat(K_GHOST_SAVED_DX, s.ghostSavedOffsetX)
+            .putFloat(K_GHOST_SAVED_DY, s.ghostSavedOffsetY)
+            .putBoolean(K_GHOST_SAVED_SET, s.hasSavedGhostPosition)
             .putString(K_GRID, s.gridMode.name)
             .putBoolean(K_FACE_GUIDE, s.showFaceGuide)
             .putFloat(K_FACE_GUIDE_SCALE, s.faceGuideScale)
@@ -267,6 +288,11 @@ class SettingsRepository(context: Context) {
         private const val K_GHOST_SCALE = "ghost_scale"
         private const val K_GHOST_DX = "ghost_dx"
         private const val K_GHOST_DY = "ghost_dy"
+        private const val K_GHOST_LOCK = "ghost_locked"
+        private const val K_GHOST_SAVED_SCALE = "ghost_saved_scale"
+        private const val K_GHOST_SAVED_DX = "ghost_saved_dx"
+        private const val K_GHOST_SAVED_DY = "ghost_saved_dy"
+        private const val K_GHOST_SAVED_SET = "ghost_saved_set"
         private const val K_GRID = "grid_mode"
         private const val K_FACE_GUIDE = "face_guide"
         private const val K_FACE_GUIDE_SCALE = "face_guide_scale"

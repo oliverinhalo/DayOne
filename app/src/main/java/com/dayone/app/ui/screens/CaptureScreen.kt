@@ -31,16 +31,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BlurOn
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Grid3x3
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.OpenWith
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -162,6 +166,16 @@ fun CaptureScreen(
 
     var adjustOverlayMode by remember { mutableStateOf(false) }
     var showTuning by remember { mutableStateOf(false) }
+    // Where the overlay sat when adjusting started, so one tap undoes a stray drag.
+    var transformBeforeAdjust by remember { mutableStateOf<Triple<Float, Float, Float>?>(null) }
+
+    // A lock can be switched on from Settings while this screen is open.
+    LaunchedEffect(settings.ghostLocked) {
+        if (settings.ghostLocked) {
+            adjustOverlayMode = false
+            transformBeforeAdjust = null
+        }
+    }
     var countdownRemaining by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
@@ -197,9 +211,9 @@ fun CaptureScreen(
             factory = { previewView },
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(adjustOverlayMode) {
+                .pointerInput(adjustOverlayMode, settings.ghostLocked) {
                     detectTransformGestures { _, pan, zoom, _ ->
-                        if (adjustOverlayMode) {
+                        if (adjustOverlayMode && !settings.ghostLocked) {
                             // Nudge and resize the ghost itself to line it up precisely.
                             if (pan != androidx.compose.ui.geometry.Offset.Zero) {
                                 viewModel.nudgeGhost(pan.x / size.width, pan.y / size.height)
@@ -366,12 +380,33 @@ fun CaptureScreen(
                         onClick = { showTuning = true }
                     )
                     Spacer(Modifier.width(8.dp))
-                    GlassIconButton(
-                        Icons.Default.OpenWith,
-                        if (adjustOverlayMode) "Stop adjusting overlay" else "Move overlay",
-                        highlighted = adjustOverlayMode,
-                        onClick = { adjustOverlayMode = !adjustOverlayMode }
-                    )
+                    if (settings.ghostLocked) {
+                        // Locked: the only thing this button does is unlock, so a stray
+                        // drag can never start from here.
+                        GlassIconButton(
+                            Icons.Default.Lock,
+                            "Overlay locked - tap to unlock",
+                            highlighted = true,
+                            onClick = {
+                                viewModel.setGhostLocked(false)
+                                haptic()
+                            }
+                        )
+                    } else {
+                        GlassIconButton(
+                            Icons.Default.OpenWith,
+                            if (adjustOverlayMode) "Stop adjusting overlay" else "Move overlay",
+                            highlighted = adjustOverlayMode,
+                            onClick = {
+                                adjustOverlayMode = !adjustOverlayMode
+                                transformBeforeAdjust = if (adjustOverlayMode) {
+                                    Triple(settings.ghostScale, settings.ghostOffsetX, settings.ghostOffsetY)
+                                } else {
+                                    null
+                                }
+                            }
+                        )
+                    }
                 }
 
                 ShutterButton(
@@ -422,6 +457,35 @@ fun CaptureScreen(
                         .align(Alignment.CenterHorizontally)
                         .padding(bottom = 6.dp)
                 )
+                // Undo the drag you didn't mean, and lock the one you did.
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    transformBeforeAdjust?.let { before ->
+                        val moved = before.first != settings.ghostScale ||
+                            before.second != settings.ghostOffsetX ||
+                            before.third != settings.ghostOffsetY
+                        if (moved) {
+                            GlassTextButton(Icons.Default.Undo, "Undo") {
+                                viewModel.applyGhostTransform(before.first, before.second, before.third)
+                            }
+                        }
+                    }
+                    if (settings.hasSavedGhostPosition) {
+                        GlassTextButton(Icons.Default.Restore, "Saved position") {
+                            viewModel.restoreGhostPosition()
+                        }
+                    }
+                    GlassTextButton(Icons.Default.Lock, "Lock here") {
+                        viewModel.setGhostLocked(true)
+                        adjustOverlayMode = false
+                        transformBeforeAdjust = null
+                        haptic()
+                    }
+                }
             }
         }
 
@@ -486,11 +550,22 @@ fun CaptureScreen(
                     label = { it.label },
                     onSelect = { viewModel.setGridMode(it) }
                 )
+                SwitchRow(
+                    title = "Lock the overlay in place",
+                    subtitle = if (settings.ghostLocked) {
+                        "Drag and pinch can't move it. Unlock to adjust."
+                    } else {
+                        "Stops a stray drag or pinch shifting it, and remembers where it is"
+                    },
+                    checked = settings.ghostLocked,
+                    onCheckedChange = { viewModel.setGhostLocked(it) }
+                )
                 SliderRow(
                     title = "Overlay size",
                     valueLabel = "${(settings.ghostScale * 100).toInt()}%",
                     value = settings.ghostScale,
                     range = 0.4f..3f,
+                    enabled = !settings.ghostLocked,
                     onValueChange = { viewModel.setGhostScale(it) }
                 )
                 SwitchRow(
@@ -532,19 +607,52 @@ fun CaptureScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp),
+                        .padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { viewModel.saveGhostPosition() },
+                        enabled = !settings.ghostLocked,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.BookmarkAdd, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Save position")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.restoreGhostPosition() },
+                        enabled = settings.hasSavedGhostPosition && !settings.ghostLocked,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Restore saved")
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedButton(
                         onClick = { viewModel.resetGhostTransform() },
+                        enabled = !settings.ghostLocked,
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text("Reset position")
+                        Text("Centre it")
                     }
                     Button(onClick = { showTuning = false }, modifier = Modifier.weight(1f)) { Text("Done") }
                 }
+                Text(
+                    "Overlay is at ${offsetLabel(settings.ghostOffsetX, settings.ghostOffsetY)}, " +
+                        "${(settings.ghostScale * 100).toInt()}% size",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+                )
                 if (state.referenceLabel.isNotBlank()) {
                     Text(
                         "Reference: ${state.referenceLabel}",
@@ -666,6 +774,40 @@ private fun GlassIconButton(
                     modifier = Modifier.size(22.dp)
                 )
             }
+        }
+    }
+}
+
+/**
+ * Human-readable overlay offset. Printing the numbers means a position can be written
+ * down and dialled back in by hand if everything else fails.
+ */
+private fun offsetLabel(dx: Float, dy: Float): String {
+    if (dx == 0f && dy == 0f) return "centre"
+    val x = (dx * 100).toInt()
+    val y = (dy * 100).toInt()
+    return "${if (x >= 0) "+" else ""}$x%, ${if (y >= 0) "+" else ""}$y%"
+}
+
+/** Pill-shaped icon + label button for the in-viewfinder actions that need a word on them. */
+@Composable
+private fun GlassTextButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = Color.Black.copy(alpha = 0.55f),
+        modifier = Modifier.clickable(onClick = onClick).semantics { contentDescription = label }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, color = Color.White)
         }
     }
 }

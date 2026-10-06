@@ -26,7 +26,9 @@ updates. It is a self-signed sideload key for a private, offline app, not a Play
   - an overlay of a previous photo in one of five styles — ghost, **outline** (edge-detected,
     the easiest to line up against), split-screen, stripes, or off
   - the reference can be yesterday's photo, the very first one, or any day you pin
-  - drag/pinch to nudge and resize the overlay, mirror it, adjust opacity
+  - drag/pinch to nudge and resize the overlay, mirror it, adjust opacity, then
+    **lock the position** so a stray drag can't shift it - with undo, a saved
+    position to restore, and the offset shown as numbers
   - grid overlays, a head-guide oval matching the auto-crop, tap-to-focus, pinch zoom,
     torch, self-timer, and an optional review-before-saving step
 - **Auto face-centred crop** — on-device ML Kit face detection crops and scales each photo
@@ -92,10 +94,10 @@ Requirements: JDK 17, Android SDK 35. The Gradle wrapper fetches everything else
 ### Cutting a release
 
 ```bash
-git tag v2.1 && git push origin v2.1
+git tag v2.3 && git push origin v2.3
 ```
 
-The `Release APK` workflow builds, tests and publishes `DayOne-v2.1.apk` to a GitHub
+The `Release APK` workflow builds, tests and publishes `DayOne-v2.3.apk` to a GitHub
 Release. Bump `versionCode` / `versionName` in `app/build.gradle.kts` first — Android
 refuses to install an update whose `versionCode` isn't higher than the installed one.
 
