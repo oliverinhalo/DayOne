@@ -11,6 +11,7 @@ import com.dayone.app.DayOneApp
 import com.dayone.app.camera.EdgeMap
 import com.dayone.app.camera.FaceCropper
 import com.dayone.app.data.AppSettings
+import com.dayone.app.data.GalleryMigrator
 import com.dayone.app.data.GhostReference
 import com.dayone.app.data.MediaStoreSaver
 import com.dayone.app.data.StreakCalculator
@@ -202,8 +203,8 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
                         MediaStoreSaver.saveImage(
                             context = getApplication(),
                             source = destination,
-                            displayName = "${project.folderName}_$today.jpg",
-                            subFolder = "DayOne/${project.folderName}"
+                            displayName = destination.name,
+                            subFolder = GalleryMigrator.folderFor(project)
                         )
                     }
                 }
@@ -248,7 +249,9 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setFaceGuideScale(scale: Float) = settingsRepo.update { it.copy(faceGuideScale = scale) }
 
-    fun setGhostScale(scale: Float) = settingsRepo.update { it.copy(ghostScale = scale) }
+    fun setGhostScale(scale: Float) = settingsRepo.update {
+        if (it.ghostLocked) it else it.copy(ghostScale = scale)
+    }
 
     fun setFaceLight(on: Boolean) = settingsRepo.update { it.copy(faceLight = on) }
 
@@ -256,19 +259,65 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setGhostFlip(flip: Boolean) = settingsRepo.update { it.copy(ghostFlip = flip) }
 
+    // A locked overlay ignores every gesture. The checks live here as well as in the UI
+    // so no future caller can move it behind the lock's back.
     fun nudgeGhost(dx: Float, dy: Float) = settingsRepo.update {
-        it.copy(
+        if (it.ghostLocked) it else it.copy(
             ghostOffsetX = (it.ghostOffsetX + dx).coerceIn(-0.5f, 0.5f),
             ghostOffsetY = (it.ghostOffsetY + dy).coerceIn(-0.5f, 0.5f)
         )
     }
 
     fun scaleGhost(factor: Float) = settingsRepo.update {
-        it.copy(ghostScale = (it.ghostScale * factor).coerceIn(0.4f, 3f))
+        if (it.ghostLocked) it else it.copy(ghostScale = (it.ghostScale * factor).coerceIn(0.4f, 3f))
     }
 
     fun resetGhostTransform() = settingsRepo.update {
         it.copy(ghostScale = 1f, ghostOffsetX = 0f, ghostOffsetY = 0f)
+    }
+
+    /**
+     * Locking also records where the overlay is, so "locked" always has a position to go
+     * back to - the whole point is that the alignment you were happy with is recoverable.
+     */
+    fun setGhostLocked(locked: Boolean) = settingsRepo.update {
+        if (locked) {
+            it.copy(
+                ghostLocked = true,
+                ghostSavedScale = it.ghostScale,
+                ghostSavedOffsetX = it.ghostOffsetX,
+                ghostSavedOffsetY = it.ghostOffsetY,
+                hasSavedGhostPosition = true
+            )
+        } else {
+            it.copy(ghostLocked = false)
+        }
+    }
+
+    fun saveGhostPosition() = settingsRepo.update {
+        it.copy(
+            ghostSavedScale = it.ghostScale,
+            ghostSavedOffsetX = it.ghostOffsetX,
+            ghostSavedOffsetY = it.ghostOffsetY,
+            hasSavedGhostPosition = true
+        )
+    }
+
+    fun restoreGhostPosition() = settingsRepo.update {
+        if (!it.hasSavedGhostPosition) it else it.copy(
+            ghostScale = it.ghostSavedScale,
+            ghostOffsetX = it.ghostSavedOffsetX,
+            ghostOffsetY = it.ghostSavedOffsetY
+        )
+    }
+
+    /** Puts a specific transform back - used by Undo after an accidental drag. */
+    fun applyGhostTransform(scale: Float, offsetX: Float, offsetY: Float) = settingsRepo.update {
+        it.copy(
+            ghostScale = scale.coerceIn(0.4f, 3f),
+            ghostOffsetX = offsetX.coerceIn(-0.5f, 0.5f),
+            ghostOffsetY = offsetY.coerceIn(-0.5f, 0.5f)
+        )
     }
 
     fun setCountdown(seconds: Int) = settingsRepo.update { it.copy(countdownSeconds = seconds) }
