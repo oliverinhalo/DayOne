@@ -15,10 +15,10 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.dayone.app.camera.FrameGeometry
 import com.dayone.app.data.AppSettings
 import com.dayone.app.data.GhostMode
 import com.dayone.app.data.GridMode
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -36,7 +36,8 @@ fun CaptureOverlay(
     outline: ImageBitmap?,
     settings: AppSettings,
     headFraction: Float,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    faceCentred: Boolean = true
 ) {
     Canvas(modifier = modifier) {
         val frame = frameRect(size)
@@ -70,7 +71,13 @@ fun CaptureOverlay(
 
         if (settings.gridMode != GridMode.NONE) drawGrid(frame, settings.gridMode)
         if (settings.showFaceGuide) {
-            drawFaceGuide(frame, headFraction * settings.faceGuideScale.coerceIn(0.4f, 2f))
+            drawFaceGuide(
+                frame = frame,
+                headFraction = headFraction * settings.faceGuideScale.coerceIn(0.4f, 2f),
+                // Where the crop puts the face, so the oval and the previous photo's face
+                // behind it agree. Without centring it is only a suggestion for headroom.
+                centerFraction = if (faceCentred) FrameGeometry.faceCenterInCrop(headFraction) else 0.42f
+            )
         }
         if (settings.showFrameBox) drawFrameCorners(frame)
     }
@@ -78,12 +85,8 @@ fun CaptureOverlay(
 
 /** The square of preview that ends up in the saved photo. */
 private fun frameRect(size: Size): Rect {
-    val side = min(size.width, size.height)
-    // Sit the square slightly above centre, matching the head-room bias the crop uses.
-    val centerY = (size.height * 0.44f).coerceIn(side / 2f, size.height - side / 2f)
-    val left = (size.width - side) / 2f
-    val top = centerY - side / 2f
-    return Rect(left, top, left + side, top + side)
+    val box = FrameGeometry.frameOn(size.width, size.height)
+    return Rect(box.left, box.top, box.left + box.side, box.top + box.side)
 }
 
 private fun DrawScope.drawOutsideScrim(frame: Rect, scrim: Color) {
@@ -202,11 +205,11 @@ private fun DrawScope.drawGrid(frame: Rect, mode: GridMode) {
 }
 
 /** Dashed oval showing where the head should sit - the same geometry the crop targets. */
-private fun DrawScope.drawFaceGuide(frame: Rect, headFraction: Float) {
+private fun DrawScope.drawFaceGuide(frame: Rect, headFraction: Float, centerFraction: Float) {
     val ovalHeight = frame.height * headFraction.coerceIn(0.15f, 0.9f)
     val ovalWidth = ovalHeight * 0.76f
     val centerX = frame.center.x
-    val centerY = frame.top + frame.height * 0.42f
+    val centerY = frame.top + frame.height * centerFraction
 
     drawOval(
         color = Color.White.copy(alpha = 0.75f),

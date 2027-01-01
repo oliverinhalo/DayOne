@@ -1,31 +1,19 @@
 package com.dayone.app.ui.screens
 
 import android.app.Application
-import android.content.Context
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Cake
 import androidx.compose.material3.Button
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -33,19 +21,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -53,32 +37,23 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dayone.app.DayOneApp
 import com.dayone.app.data.AppSettings
+import com.dayone.app.data.Birthdays
 import com.dayone.app.data.db.Project
 import com.dayone.app.data.db.Weekdays
 import com.dayone.app.notify.ReminderScheduler
+import com.dayone.app.ui.components.AccentPalette
+import com.dayone.app.ui.components.AccentPicker
+import com.dayone.app.ui.components.BirthdayDialog
 import com.dayone.app.ui.components.SectionHeader
 import com.dayone.app.ui.components.SettingRow
 import com.dayone.app.ui.components.SettingsCard
 import com.dayone.app.ui.components.TimePickerDialog
 import com.dayone.app.ui.components.WeekdayPicker
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-
-/** 18 years ago today - a sane starting point for a birthday picker. */
-internal fun defaultBirthdayMillis(): Long =
-    LocalDate.now().minusYears(18).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
-
-private val palette = listOf(
-    0xFF00E5A0.toInt(), 0xFF4FC3F7.toInt(), 0xFFFFB74D.toInt(),
-    0xFFF06292.toInt(), 0xFFBA68C8.toInt(), 0xFFFFD54F.toInt(),
-    0xFF81C784.toInt(), 0xFFFF8A65.toInt()
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -87,18 +62,15 @@ fun CreateProjectScreen(
     onCancel: () -> Unit,
     viewModel: CreateProjectViewModel = viewModel()
 ) {
-    val context = LocalContext.current
     val defaults by viewModel.settings.collectAsStateWithLifecycle()
 
-    var name by remember { mutableStateOf("") }
-    var color by remember { mutableIntStateOf(palette.first()) }
-    var reminderMinute by remember(defaults.defaultReminderMinuteOfDay) {
-        mutableIntStateOf(defaults.defaultReminderMinuteOfDay)
+    var name by rememberSaveable { mutableStateOf("") }
+    var color by rememberSaveable { mutableIntStateOf(AccentPalette.first().first) }
+    var reminderMinute by rememberSaveable { mutableIntStateOf(defaults.defaultReminderMinuteOfDay) }
+    var daysMask by rememberSaveable {
+        mutableIntStateOf(defaults.defaultActiveDaysMask.takeIf { Weekdays.count(it) > 0 } ?: Weekdays.ALL)
     }
-    var daysMask by remember(defaults.defaultActiveDaysMask) {
-        mutableIntStateOf(defaults.defaultActiveDaysMask)
-    }
-    var birthDateMillis by remember { mutableStateOf<Long?>(null) }
+    var birthDateMillis by rememberSaveable { mutableStateOf<Long?>(null) }
     var showTimePicker by remember { mutableStateOf(false) }
     var showBirthdayPicker by remember { mutableStateOf(false) }
     var creating by remember { mutableStateOf(false) }
@@ -132,23 +104,7 @@ fun CreateProjectScreen(
             )
 
             SectionHeader("Accent colour")
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                palette.forEach { argb ->
-                    val selected = argb == color
-                    Box(
-                        modifier = Modifier
-                            .size(if (selected) 38.dp else 32.dp)
-                            .clip(CircleShape)
-                            .background(Color(argb))
-                            .border(
-                                width = if (selected) 3.dp else 0.dp,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                shape = CircleShape
-                            )
-                            .clickable { color = argb }
-                    )
-                }
-            }
+            AccentPicker(selected = color, onSelect = { color = it })
 
             SectionHeader("Schedule")
             SettingsCard {
@@ -174,10 +130,7 @@ fun CreateProjectScreen(
                 SettingRow(
                     title = "Birthday (optional)",
                     subtitle = birthDateMillis
-                        ?.let {
-                            Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
-                                .format(DateTimeFormatter.ofPattern("d MMMM yyyy"))
-                        }
+                        ?.let { Birthdays.toDate(it).format(DateTimeFormatter.ofPattern("d MMMM yyyy")) }
                         ?: "Lets videos show an age counter",
                     icon = Icons.Default.Cake,
                     onClick = { showBirthdayPicker = true }
@@ -191,7 +144,6 @@ fun CreateProjectScreen(
                     if (creating) return@Button
                     creating = true
                     viewModel.create(
-                        context = context,
                         name = name.trim().ifBlank { "Untitled" },
                         colorArgb = color,
                         reminderMinuteOfDay = reminderMinute,
@@ -223,26 +175,18 @@ fun CreateProjectScreen(
     }
 
     if (showBirthdayPicker) {
-        val state = rememberDatePickerState(
-            // Most people setting up an age counter are adults, so start the picker
-            // somewhere useful instead of on today's date.
-            initialSelectedDateMillis = birthDateMillis ?: defaultBirthdayMillis(),
-            yearRange = 1900..LocalDate.now().year
-        )
-        DatePickerDialog(
-            onDismissRequest = { showBirthdayPicker = false },
-            confirmButton = {
-                TextButton(onClick = {
-                    birthDateMillis = state.selectedDateMillis
-                    showBirthdayPicker = false
-                }) { Text("Set") }
+        BirthdayDialog(
+            initialMillis = birthDateMillis,
+            onDismiss = { showBirthdayPicker = false },
+            onClear = {
+                birthDateMillis = null
+                showBirthdayPicker = false
             },
-            dismissButton = {
-                TextButton(onClick = { showBirthdayPicker = false }) { Text("Cancel") }
+            onConfirm = { millis ->
+                birthDateMillis = millis
+                showBirthdayPicker = false
             }
-        ) {
-            DatePicker(state = state)
-        }
+        )
     }
 }
 
@@ -254,7 +198,6 @@ class CreateProjectViewModel(app: Application) : AndroidViewModel(app) {
     val settings: StateFlow<AppSettings> get() = settingsRepo.settings
 
     fun create(
-        context: Context,
         name: String,
         colorArgb: Int,
         reminderMinuteOfDay: Int,
@@ -273,7 +216,9 @@ class CreateProjectViewModel(app: Application) : AndroidViewModel(app) {
                 nagIntervalMinutes = defaults.defaultNagIntervalMinutes,
                 nagUntilMinuteOfDay = defaults.defaultNagUntilMinuteOfDay
             )
-            withContext(Dispatchers.IO) { ReminderScheduler.schedule(context, project) }
+            // Nothing to stay consistent with yet, so a new project saves what the frame shows.
+            settingsRepo.setSavesExactFrame(project.id, true)
+            withContext(Dispatchers.IO) { ReminderScheduler.schedule(getApplication(), project) }
             onCreated()
         }
     }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.CameraAlt
@@ -33,14 +34,12 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Weekend
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +68,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -76,7 +76,13 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
+import com.dayone.app.notify.ReminderNotifier
 import com.dayone.app.ui.components.ConfirmDialog
+import com.dayone.app.ui.components.UpdateBanner
+import com.dayone.app.ui.components.act
+import com.dayone.app.ui.components.openNotificationSettings
+import com.dayone.app.ui.components.wantsAttention
+import com.dayone.app.ui.theme.readableOn
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,11 +96,15 @@ fun ProjectListScreen(
     val context = LocalContext.current
     val active by viewModel.activeCards.collectAsStateWithLifecycle()
     val archived by viewModel.archivedCards.collectAsStateWithLifecycle()
+    val update by viewModel.updates.state.collectAsStateWithLifecycle()
+    val loaded by viewModel.loaded.collectAsStateWithLifecycle()
 
     val alarmManager = remember { context.getSystemService(Context.ALARM_SERVICE) as AlarmManager }
     var needsExactAlarmPermission by remember {
         mutableStateOf(Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms())
     }
+
+    var notificationsBlocked by remember { mutableStateOf(!ReminderNotifier.canPostNotifications(context)) }
 
     // Re-check whenever the screen resumes (e.g. after returning from system Settings)
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -104,6 +114,7 @@ fun ProjectListScreen(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     needsExactAlarmPermission = !alarmManager.canScheduleExactAlarms()
                 }
+                notificationsBlocked = !ReminderNotifier.canPostNotifications(context)
                 viewModel.refresh()
             }
         }
@@ -140,6 +151,19 @@ fun ProjectListScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (update.wantsAttention()) {
+                item { UpdateBanner(update, onClick = { viewModel.updates.act(update) }) }
+            }
+
+            if (notificationsBlocked && active.any { it.project.reminderEnabled }) {
+                item {
+                    WarningBanner(
+                        text = "Notifications are off, so reminders can't reach you. Tap to turn them on.",
+                        onClick = { context.openNotificationSettings() }
+                    )
+                }
+            }
+
             if (needsExactAlarmPermission) {
                 item {
                     WarningBanner(
@@ -163,7 +187,7 @@ fun ProjectListScreen(
                 }
             }
 
-            if (active.isEmpty() && archived.isEmpty()) {
+            if (loaded && active.isEmpty() && archived.isEmpty()) {
                 item { EmptyState() }
             }
 
@@ -173,7 +197,7 @@ fun ProjectListScreen(
                     onClick = { onOpenProject(card.project.id) },
                     onCapture = { onQuickCapture(card.project.id) },
                     onRename = { viewModel.renameProject(card.project, it) },
-                    onSkipToday = { viewModel.skipToday(card.project) },
+                    onSetSkipped = { viewModel.setSkippedToday(card.project, it) },
                     onArchive = { viewModel.setArchived(card.project, true) },
                     onDelete = { viewModel.deleteProject(card.project) }
                 )
@@ -195,7 +219,7 @@ fun ProjectListScreen(
                         onClick = { onOpenProject(card.project.id) },
                         onCapture = { onQuickCapture(card.project.id) },
                         onRename = { viewModel.renameProject(card.project, it) },
-                        onSkipToday = { },
+                        onSetSkipped = { },
                         onArchive = { viewModel.setArchived(card.project, false) },
                         onDelete = { viewModel.deleteProject(card.project) }
                     )
@@ -288,13 +312,15 @@ private fun ProjectCard(
     onClick: () -> Unit,
     onCapture: () -> Unit,
     onRename: (String) -> Unit,
-    onSkipToday: () -> Unit,
+    onSetSkipped: (Boolean) -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit
 ) {
     val project = card.project
     val stats = card.stats
     val accent = Color(project.colorArgb)
+    // The plain accent is for fills; anything thin enough to be read needs more contrast.
+    val accentText = accent.readableOn(MaterialTheme.colorScheme.surfaceContainer)
     var showMenu by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -330,7 +356,7 @@ private fun ProjectCard(
                     Text(
                         project.name.take(1).uppercase(),
                         style = MaterialTheme.typography.titleLarge,
-                        color = accent
+                        color = accentText
                     )
                 }
             }
@@ -341,22 +367,23 @@ private fun ProjectCard(
                 Text(
                     project.name,
                     style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(3.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (stats.current > 0) {
                         Icon(
                             Icons.Default.LocalFireDepartment,
-                            contentDescription = null,
-                            tint = accent,
+                            contentDescription = "Streak",
+                            tint = accentText,
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(Modifier.width(3.dp))
                         Text(
                             "${stats.current}",
                             style = MaterialTheme.typography.labelLarge,
-                            color = accent,
+                            color = accentText,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(Modifier.width(10.dp))
@@ -365,7 +392,8 @@ private fun ProjectCard(
                         statusLine(card),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -376,11 +404,11 @@ private fun ProjectCard(
                 stats.doneToday -> Icon(
                     Icons.Default.CheckCircle,
                     contentDescription = "Done today",
-                    tint = accent
+                    tint = accentText
                 )
                 stats.restDayToday || card.skippedToday -> Icon(
                     if (card.skippedToday) Icons.Default.SkipNext else Icons.Default.Weekend,
-                    contentDescription = "Not scheduled today",
+                    contentDescription = if (card.skippedToday) "Skipped today" else "Not scheduled today",
                     tint = MaterialTheme.colorScheme.outline
                 )
                 else -> FilledTonalIconButton(onClick = onCapture) {
@@ -401,8 +429,15 @@ private fun ProjectCard(
                     if (!archivedStyle && !stats.doneToday && !stats.restDayToday && !card.skippedToday) {
                         DropdownMenuItem(
                             text = { Text("Skip today") },
-                            onClick = { showMenu = false; onSkipToday() },
+                            onClick = { showMenu = false; onSetSkipped(true) },
                             leadingIcon = { Icon(Icons.Default.SkipNext, contentDescription = null) }
+                        )
+                    }
+                    if (!archivedStyle && card.skippedToday && !stats.doneToday) {
+                        DropdownMenuItem(
+                            text = { Text("Undo skip") },
+                            onClick = { showMenu = false; onSetSkipped(false) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = null) }
                         )
                     }
                     DropdownMenuItem(
@@ -439,7 +474,10 @@ private fun ProjectCard(
                 )
             },
             confirmButton = {
-                TextButton(onClick = { onRename(name); showRenameDialog = false }) { Text("Save") }
+                TextButton(
+                    onClick = { onRename(name); showRenameDialog = false },
+                    enabled = name.isNotBlank()
+                ) { Text("Save") }
             },
             dismissButton = {
                 TextButton(onClick = { showRenameDialog = false }) { Text("Cancel") }
@@ -450,7 +488,7 @@ private fun ProjectCard(
     if (showDeleteDialog) {
         ConfirmDialog(
             title = "Delete project?",
-            message = "This permanently deletes \"${project.name}\" and all ${stats.total} of its photos. " +
+            message = "This permanently deletes \"${project.name}\" and ${photoCount(stats.total)}. " +
                 "Export a backup first if you might want them later.",
             confirmLabel = "Delete",
             destructive = true,
@@ -458,6 +496,12 @@ private fun ProjectCard(
             onDismiss = { showDeleteDialog = false }
         )
     }
+}
+
+private fun photoCount(total: Int): String = when (total) {
+    0 -> "everything in it"
+    1 -> "the photo in it"
+    else -> "all $total of its photos"
 }
 
 private fun statusLine(card: ProjectCardState): String {

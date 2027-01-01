@@ -1,10 +1,8 @@
 package com.dayone.app.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.view.HapticFeedbackConstants
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.BackHandler
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -19,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,9 +25,12 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BlurOn
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -44,7 +46,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,6 +58,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -73,24 +76,33 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dayone.app.DayOneApp
 import com.dayone.app.data.GhostMode
 import com.dayone.app.data.GhostReference
 import com.dayone.app.data.GridMode
 import com.dayone.app.ui.components.ChoiceRow
 import com.dayone.app.ui.components.SliderRow
 import com.dayone.app.ui.components.SwitchRow
+import com.dayone.app.ui.components.findActivity
+import com.dayone.app.ui.components.hasPermission
+import com.dayone.app.ui.components.rememberPermissionRequest
+import java.io.File
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -107,19 +119,32 @@ fun CaptureScreen(
 
     LaunchedEffect(projectId) { viewModel.load(projectId) }
 
-    var hasCameraPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    var hasCameraPermission by remember { mutableStateOf(context.hasPermission(Manifest.permission.CAMERA)) }
+    val requestCamera = rememberPermissionRequest(Manifest.permission.CAMERA) { hasCameraPermission = it }
+    // Coming back from system Settings, where it may just have been switched on.
+    LifecycleResumeEffect(Unit) {
+        hasCameraPermission = context.hasPermission(Manifest.permission.CAMERA)
+        onPauseOrDispose { }
     }
-    val permissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCameraPermission = granted }
 
     if (!hasCameraPermission) {
-        PermissionRequestUi(onRequest = { permissionLauncher.launch(Manifest.permission.CAMERA) })
+        PermissionRequestUi(onRequest = requestCamera, onBack = onDone)
         return
+    }
+
+    // The viewfinder is dark whatever the theme, so the clock and battery need to be light.
+    DisposableEffect(Unit) {
+        val bars = context.findActivity()?.window?.let { WindowCompat.getInsetsController(it, view) }
+        val previous = bars?.isAppearanceLightStatusBars
+        bars?.isAppearanceLightStatusBars = false
+        onDispose { if (bars != null && previous != null) bars.isAppearanceLightStatusBars = previous }
+    }
+
+    // An update closes the app, which would lose a shot that hasn't been kept yet.
+    DisposableEffect(Unit) {
+        val updates = (context.applicationContext as DayOneApp).updates
+        updates.cameraOpen = true
+        onDispose { updates.cameraOpen = false }
     }
 
     val cameraController = remember { com.dayone.app.camera.CameraController(context) }
@@ -129,22 +154,27 @@ fun CaptureScreen(
     var cameraReady by remember { mutableStateOf(false) }
     val torchOn by cameraController.torchOn.collectAsStateWithLifecycle()
     val hasTorch by cameraController.hasTorch.collectAsStateWithLifecycle()
-    var usingFront by remember { mutableStateOf(settings.useFrontCamera) }
+    val canSwitchCamera by cameraController.canSwitch.collectAsStateWithLifecycle()
+    val usingFront by cameraController.useFrontCamera.collectAsStateWithLifecycle()
+    var cameraError by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(Unit) {
         cameraController.bind(
             lifecycleOwner = lifecycleOwner,
             previewView = previewView,
-            front = usingFront,
-            onReady = { cameraReady = true },
-            onError = { cameraReady = false }
+            front = settings.useFrontCamera,
+            onReady = { cameraReady = true; cameraError = null },
+            onError = {
+                cameraReady = false
+                cameraError = "The camera couldn't be opened. Another app may be using it."
+            }
         )
         onDispose { cameraController.shutdown() }
     }
 
     // Screen-as-fill-light: push the window to full brightness while it's on.
     DisposableEffect(settings.faceLight, settings.faceLightIntensity) {
-        val window = (context as? android.app.Activity)?.window
+        val window = context.findActivity()?.window
         val previous = window?.attributes?.screenBrightness
         if (window != null && settings.faceLight) {
             window.attributes = window.attributes.apply {
@@ -184,17 +214,44 @@ fun CaptureScreen(
     }
 
     fun shoot() {
+        if (!viewModel.beginCapture()) return
         val raw = File(context.cacheDir, "raw_${System.currentTimeMillis()}.jpg")
+        val width = previewView.width
+        val height = previewView.height
         haptic()
-        cameraController.capture(raw, mirror = usingFront && settings.mirrorFrontCamera) { success, _ ->
-            if (success) viewModel.processCapture(raw, reviewFirst = settings.reviewBeforeSave)
+        cameraController.capture(
+            outFile = raw,
+            mirror = usingFront && settings.mirrorFrontCamera,
+            displayRotation = previewView.display?.rotation
+        ) { success, cause ->
+            if (success) viewModel.processCapture(raw, settings.reviewBeforeSave, width, height)
+            else viewModel.captureFailed(raw, cause)
+        }
+    }
+
+    var countdownJob by remember { mutableStateOf<Job?>(null) }
+    fun cancelCountdown() {
+        countdownJob?.cancel()
+        countdownRemaining = 0
+    }
+
+    // Back steps out of whatever is open first. Leaving outright with a shot on screen
+    // would throw it away, which is what "Retake" is for.
+    BackHandler(enabled = state.pending != null || countdownRemaining > 0 || adjustOverlayMode) {
+        when {
+            state.pending != null -> viewModel.discardPending()
+            countdownRemaining > 0 -> cancelCountdown()
+            else -> {
+                adjustOverlayMode = false
+                transformBeforeAdjust = null
+            }
         }
     }
 
     // Countdown timer, so you can put the phone down and get into frame.
     fun requestShot() {
         if (countdownRemaining > 0) return
-        scope.launch {
+        countdownJob = scope.launch {
             if (settings.countdownSeconds > 0) {
                 countdownRemaining = settings.countdownSeconds
                 while (countdownRemaining > 0) {
@@ -236,6 +293,7 @@ fun CaptureScreen(
             outline = state.referenceOutline,
             settings = settings,
             headFraction = state.project?.headFraction ?: 0.42f,
+            faceCentred = state.project?.autoCropFace ?: true,
             modifier = Modifier.fillMaxSize()
         )
 
@@ -246,20 +304,25 @@ fun CaptureScreen(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
             GlassIconButton(Icons.Default.Close, "Close", onClick = onDone)
             Spacer(Modifier.width(8.dp))
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = Color.Black.copy(alpha = 0.45f)
+                color = Color.Black.copy(alpha = 0.45f),
+                modifier = Modifier.weight(1f, fill = false)
             ) {
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Text(
                         state.project?.name.orEmpty(),
                         style = MaterialTheme.typography.titleSmall,
                         color = Color.White,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         buildString {
@@ -267,11 +330,14 @@ fun CaptureScreen(
                             if (state.streak > 0) append("  •  ${state.streak} day streak")
                         },
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.75f)
+                        color = Color.White.copy(alpha = 0.75f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
-            Spacer(Modifier.weight(1f))
+            }
+            Spacer(Modifier.width(8.dp))
             if (hasTorch) {
                 GlassIconButton(
                     if (torchOn) Icons.Default.FlashOn else Icons.Default.FlashOff,
@@ -286,13 +352,14 @@ fun CaptureScreen(
                 highlighted = settings.faceLight,
                 onClick = { viewModel.setFaceLight(!settings.faceLight) }
             )
-            Spacer(Modifier.width(8.dp))
-            GlassIconButton(Icons.Default.Cameraswitch, "Flip camera", onClick = {
-                cameraController.toggleCamera(lifecycleOwner, previewView) { front ->
-                    usingFront = front
-                    viewModel.rememberLens(front)
-                }
-            })
+            if (canSwitchCamera) {
+                Spacer(Modifier.width(8.dp))
+                GlassIconButton(Icons.Default.Cameraswitch, "Flip camera", onClick = {
+                    cameraController.toggleCamera(lifecycleOwner, previewView) { front ->
+                        viewModel.rememberLens(front)
+                    }
+                })
+            }
         }
 
         // ---- countdown -----------------------------------------------------------
@@ -469,7 +536,7 @@ fun CaptureScreen(
                             before.second != settings.ghostOffsetX ||
                             before.third != settings.ghostOffsetY
                         if (moved) {
-                            GlassTextButton(Icons.Default.Undo, "Undo") {
+                            GlassTextButton(Icons.AutoMirrored.Filled.Undo, "Undo") {
                                 viewModel.applyGhostTransform(before.first, before.second, before.third)
                             }
                         }
@@ -498,7 +565,7 @@ fun CaptureScreen(
             )
         }
 
-        state.error?.let { message ->
+        (state.error ?: cameraError)?.let { message ->
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 shape = RoundedCornerShape(12.dp),
@@ -508,9 +575,13 @@ fun CaptureScreen(
                     .padding(16.dp)
             ) {
                 Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(message, color = MaterialTheme.colorScheme.onErrorContainer)
+                    Text(
+                        message,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
                     Spacer(Modifier.width(8.dp))
-                    IconButton(onClick = { viewModel.clearError() }) {
+                    IconButton(onClick = { viewModel.clearError(); cameraError = null }) {
                         Icon(Icons.Default.Close, contentDescription = "Dismiss")
                     }
                 }
@@ -523,7 +594,8 @@ fun CaptureScreen(
             onDismissRequest = { showTuning = false },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ) {
-            Column(modifier = Modifier.padding(bottom = 24.dp)) {
+            // Scrolls, because with every option open it is taller than a small phone.
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
                 Text(
                     "Overlay",
                     style = MaterialTheme.typography.titleMedium,
@@ -675,20 +747,25 @@ private fun ReviewOverlay(pending: PendingShot, onSave: () -> Unit, onRetake: ()
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.92f)),
+            .background(Color.Black.copy(alpha = 0.92f))
+            // Otherwise taps between the buttons fall through to the camera behind.
+            .pointerInput(Unit) { detectTapGestures { } },
         contentAlignment = Alignment.Center
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .systemBarsPadding()
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             androidx.compose.foundation.Image(
                 bitmap = pending.preview,
                 contentDescription = "Photo just taken",
+                // Shrinks to fit in landscape, so the buttons below stay on screen.
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .aspectRatio(1f)
                     .clip(RoundedCornerShape(20.dp))
             )
             Spacer(Modifier.height(20.dp))
@@ -722,7 +799,7 @@ private fun ShutterButton(enabled: Boolean, busy: Boolean, onClick: () -> Unit) 
             .size(78.dp)
             .clip(CircleShape)
             .background(Color.White.copy(alpha = if (enabled) 0.95f else 0.5f))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = "Take photo" },
         contentAlignment = Alignment.Center
     ) {
@@ -756,7 +833,13 @@ private fun GlassIconButton(
         modifier = Modifier.size(44.dp)
     ) {
         Box(
-            modifier = Modifier.pointerInput(Unit) { detectTapGestures { onClick() } },
+            // clickable, not a bare tap detector: this is what TalkBack and keyboards look for.
+            modifier = Modifier.clickable(role = Role.Button, onClickLabel = contentDescription, onClick = onClick)
+                .then(
+                    // The icon carries the name; a text label ("3s") needs it added.
+                    if (label != null) Modifier.semantics { this.contentDescription = "$contentDescription, $label" }
+                    else Modifier
+                ),
             contentAlignment = Alignment.Center
         ) {
             if (label != null) {
@@ -813,19 +896,25 @@ private fun GlassTextButton(
 }
 
 @Composable
-private fun PermissionRequestUi(onRequest: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text(
-            "DayOne needs camera access to take your daily photo.",
-            style = MaterialTheme.typography.bodyLarge
-        )
-        Spacer(Modifier.height(16.dp))
-        Button(onClick = onRequest) { Text("Grant camera permission") }
+private fun PermissionRequestUi(onRequest: () -> Unit, onBack: () -> Unit) {
+    Surface(modifier = Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .systemBarsPadding()
+                .padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Text(
+                "DayOne needs the camera to take your daily photo.",
+                style = MaterialTheme.typography.bodyLarge,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onRequest) { Text("Allow camera") }
+            Spacer(Modifier.height(4.dp))
+            TextButton(onClick = onBack) { Text("Not now") }
+        }
     }
 }

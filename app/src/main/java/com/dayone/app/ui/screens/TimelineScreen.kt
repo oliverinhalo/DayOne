@@ -10,14 +10,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -49,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -66,14 +66,16 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.dayone.app.DayOneApp
 import com.dayone.app.data.db.PhotoEntry
+import com.dayone.app.notify.ReminderScheduler
 import com.dayone.app.ui.components.ConfirmDialog
+import java.io.File
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.io.File
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -122,7 +124,7 @@ fun TimelineScreen(
         val pagerState = rememberPagerState(initialPage = startIndex) { entries.size }
         val listState = rememberLazyListState()
         var showDeleteDialog by remember { mutableStateOf(false) }
-        var noteDraft by remember { mutableStateOf<String?>(null) }
+        var noteDraft by rememberSaveable { mutableStateOf<String?>(null) }
 
         // Keep the thumbnail strip in step with whichever day is on screen.
         LaunchedEffect(pagerState) {
@@ -145,11 +147,13 @@ fun TimelineScreen(
                     .fillMaxWidth()
                     .weight(1f)
             ) { page ->
-                val entry = entries[page]
+                // The pager can ask for one page too many in the frame after a delete.
+                val entry = entries.getOrNull(page) ?: return@HorizontalPager
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     AsyncImage(
                         model = entry.filePath,
-                        contentDescription = "Photo from ${LocalDate.ofEpochDay(entry.dateEpochDay)}",
+                        contentDescription = "Photo from " + LocalDate.ofEpochDay(entry.dateEpochDay)
+                            .format(DateTimeFormatter.ofPattern("d MMMM yyyy")),
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -164,13 +168,14 @@ fun TimelineScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        val date = LocalDate.ofEpochDay(current.dateEpochDay)
+                        // The year goes underneath: a date that wraps moves the photo as you swipe.
                         Text(
-                            LocalDate.ofEpochDay(current.dateEpochDay)
-                                .format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy")),
+                            date.format(DateTimeFormatter.ofPattern("EEE, d MMM")),
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            "Day ${index + 1} of ${entries.size}",
+                            "${date.year}  •  Day ${index + 1} of ${entries.size}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -178,7 +183,7 @@ fun TimelineScreen(
                     IconButton(onClick = { viewModel.toggleFavorite(current) }) {
                         Icon(
                             if (current.favorite) Icons.Default.Star else Icons.Default.StarBorder,
-                            contentDescription = "Favourite",
+                            contentDescription = if (current.favorite) "Remove from favourites" else "Add to favourites",
                             tint = if (current.favorite) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -226,10 +231,10 @@ fun TimelineScreen(
                     Slider(
                         value = index.toFloat(),
                         onValueChange = { value ->
-                            scope.launch { pagerState.scrollToPage(value.toInt().coerceIn(0, entries.lastIndex)) }
+                            scope.launch { pagerState.scrollToPage(value.roundToInt().coerceIn(0, entries.lastIndex)) }
                         },
-                        valueRange = 0f..entries.lastIndex.toFloat(),
-                        steps = (entries.size - 2).coerceAtLeast(0)
+                        // No steps: a tick per day is a solid bar once there are a few hundred.
+                        valueRange = 0f..entries.lastIndex.toFloat()
                     )
                 }
             }
@@ -240,12 +245,12 @@ fun TimelineScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.padding(bottom = 16.dp)
             ) {
-                items(entries.size, key = { entries[it].id }) { i ->
-                    val entry = entries[i]
+                itemsIndexed(entries, key = { _, entry -> entry.id }) { i, entry ->
                     val selected = i == index
                     AsyncImage(
                         model = entry.filePath,
-                        contentDescription = null,
+                        contentDescription = LocalDate.ofEpochDay(entry.dateEpochDay)
+                            .format(DateTimeFormatter.ofPattern("d MMMM yyyy")),
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .size(58.dp)
@@ -265,7 +270,8 @@ fun TimelineScreen(
         if (showDeleteDialog) {
             ConfirmDialog(
                 title = "Delete this photo?",
-                message = "The photo for ${LocalDate.ofEpochDay(current.dateEpochDay)} will be removed from the project and from disk.",
+                message = "The photo for ${LocalDate.ofEpochDay(current.dateEpochDay).format(DateTimeFormatter.ofPattern("d MMMM yyyy"))} " +
+                    "will be removed from the project and from disk.",
                 confirmLabel = "Delete",
                 destructive = true,
                 onConfirm = { viewModel.deleteEntry(current) },
@@ -274,7 +280,7 @@ fun TimelineScreen(
         }
 
         noteDraft?.let { draft ->
-            var text by remember(current.id) { mutableStateOf(draft) }
+            var text by rememberSaveable { mutableStateOf(draft) }
             AlertDialog(
                 onDismissRequest = { noteDraft = null },
                 title = { Text("Note for this day") },
@@ -333,7 +339,14 @@ class TimelineViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteEntry(entry: PhotoEntry) {
-        viewModelScope.launch { repo.deleteEntry(entry) }
+        val app = getApplication<DayOneApp>()
+        app.appScope.launch {
+            repo.deleteEntry(entry)
+            // Today is missing its photo again, so today's reminder has something to say.
+            if (entry.dateEpochDay == LocalDate.now().toEpochDay()) {
+                repo.getProject(entry.projectId)?.let { ReminderScheduler.resumeToday(app, it) }
+            }
+        }
     }
 
     fun toggleFavorite(entry: PhotoEntry) {

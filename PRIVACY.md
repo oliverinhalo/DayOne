@@ -2,11 +2,12 @@
 
 # Privacy Policy
 
-Last updated: September 2026
+Last updated: January 2027
 
-Short version: DayOne collects nothing, sends nothing, and cannot reach the
-internet. There is no account to create and no data to delete from a server,
-because there is no server.
+Short version: DayOne collects nothing and sends nothing about you. Your photos,
+notes and settings stay on your device. The only thing the app uses the internet for
+is fetching its own updates from GitHub, which you can turn off. There is no account
+to create and no data to delete from a server, because there is no server.
 
 What the app stores, and where
 - Photos you take are written to this app's private folder on your device.
@@ -16,11 +17,21 @@ What the app stores, and where
   you create are written to the folders you would expect (Movies, Pictures,
   Documents) on this device.
 
-What the app sends: nothing
-DayOne does not request the INTERNET permission. Android therefore prevents it
-from opening any network connection, whatever its code or any bundled library
-tries to do. There is no analytics, no crash reporting, no advertising and no
-tracking of any kind.
+Updates, the only use of the internet
+When you open the app, at most twice a day, it asks GitHub for the latest version of
+DayOne, and downloads it if it is newer. Like any web request, this lets GitHub see
+your IP address. Nothing else goes with it: no photos, no notes, no identifier, and
+nothing about your phone or how you use the app. GitHub's own privacy statement covers
+what it does with such requests. Turn off "Update automatically" in Settings, About,
+and the app contacts GitHub only when you tap "Check for updates".
+
+The copy of DayOne from Google Play is updated by Google Play instead. It does not
+request the INTERNET permission, so it cannot open any network connection at all.
+
+What the app sends besides that: nothing
+The app is set up to refuse secure connections to any address other than GitHub's, and
+all unencrypted ones, whatever a bundled library tries to do. There is no analytics, no
+crash reporting, no advertising and no tracking of any kind.
 
 Face detection
 To keep your face in the same place from day to day, photos are analysed on-device
@@ -33,6 +44,10 @@ Permissions and why they are needed
 - Notifications: to remind you to take the day's photo.
 - Alarms and reminders: to schedule those reminders at the time you choose.
 - Run at startup: to restore your reminders after the phone reboots.
+- Internet and network state: to look for and download updates, and to wait for Wi-Fi
+  before doing so. Not in the Google Play copy.
+- Install apps: to install those updates, once you have allowed it. Not in the Google
+  Play copy.
 - Storage (Android 9 and older only): to save exported videos and gallery copies
   to shared folders. Newer versions of Android need no storage permission for this.
 

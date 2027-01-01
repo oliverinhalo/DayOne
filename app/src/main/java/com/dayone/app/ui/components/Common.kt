@@ -2,11 +2,14 @@ package com.dayone.app.ui.components
 
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -16,6 +19,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -23,27 +28,39 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SelectableDates
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.dayone.app.data.Birthdays
+import com.dayone.app.ui.theme.readableOn
 import java.time.LocalDate
 import java.time.format.TextStyle
 import java.util.Locale
@@ -153,11 +170,17 @@ fun SliderRow(
 ) {
     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+            val alpha = if (enabled) 1f else 0.45f
+            Text(
+                title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha),
+                modifier = Modifier.weight(1f)
+            )
             Text(
                 valueLabel,
                 style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary
+                color = MaterialTheme.colorScheme.primary.copy(alpha = alpha)
             )
         }
         Slider(
@@ -178,10 +201,15 @@ fun <T> ChoiceRow(
     options: List<T>,
     selected: T,
     label: (T) -> String,
+    enabled: Boolean = true,
     onSelect: (T) -> Unit
 ) {
     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Text(title, style = MaterialTheme.typography.bodyLarge)
+        Text(
+            title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.45f)
+        )
         Spacer(Modifier.height(8.dp))
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -192,6 +220,7 @@ fun <T> ChoiceRow(
             options.forEach { option ->
                 FilterChip(
                     selected = option == selected,
+                    enabled = enabled,
                     onClick = { onSelect(option) },
                     label = { Text(label(option)) },
                     colors = FilterChipDefaults.filterChipColors()
@@ -227,7 +256,14 @@ fun WeekdayPicker(
                             if (selected) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.surfaceVariant
                         )
-                        .clickable(enabled = enabled) { onMaskChange(mask xor (1 shl (day - 1))) },
+                        .toggleable(value = selected, enabled = enabled, role = Role.Checkbox) {
+                            onMaskChange(mask xor (1 shl (day - 1)))
+                        }
+                        // Two T's and two S's tell a screen reader nothing.
+                        .semantics {
+                            contentDescription = java.time.DayOfWeek.of(day)
+                                .getDisplayName(TextStyle.FULL, Locale.getDefault())
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -317,6 +353,89 @@ fun ConfirmDialog(
     )
 }
 
+/** Black or white, whichever can be read on [background]. */
+fun contentColorOn(background: Color): Color =
+    if (background.luminance() > 0.4f) Color.Black else Color.White
+
+val AccentPalette = listOf(
+    0xFF00E5A0.toInt() to "Green", 0xFF4FC3F7.toInt() to "Blue", 0xFFFFB74D.toInt() to "Orange",
+    0xFFF06292.toInt() to "Pink", 0xFFBA68C8.toInt() to "Purple", 0xFFFFD54F.toInt() to "Yellow",
+    0xFF81C784.toInt() to "Sage", 0xFFFF8A65.toInt() to "Coral"
+)
+
+/** The accent colour choices, wrapping onto a second line where eight don't fit in one. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AccentPicker(selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        AccentPalette.forEach { (argb, name) ->
+            val isSelected = argb == selected
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .selectable(selected = isSelected, role = Role.RadioButton) { onSelect(argb) }
+                    .semantics { contentDescription = name },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(if (isSelected) 38.dp else 32.dp)
+                        .clip(CircleShape)
+                        .background(Color(argb))
+                        .then(
+                            if (isSelected) Modifier.border(3.dp, MaterialTheme.colorScheme.onSurface, CircleShape)
+                            else Modifier
+                        )
+                )
+            }
+        }
+    }
+}
+
+/** A birthday as a calendar date. Future dates can't be picked. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BirthdayDialog(
+    initialMillis: Long?,
+    onDismiss: () -> Unit,
+    onClear: () -> Unit,
+    onConfirm: (Long) -> Unit
+) {
+    val today = LocalDate.now()
+    val state = rememberDatePickerState(
+        // Most people setting up an age counter are adults, so start the picker somewhere
+        // useful instead of on today's date.
+        initialSelectedDateMillis = Birthdays.toMillis(
+            initialMillis?.let { Birthdays.toDate(it) } ?: today.minusYears(18)
+        ),
+        yearRange = 1900..today.year,
+        selectableDates = object : SelectableDates {
+            override fun isSelectableDate(utcTimeMillis: Long) = utcTimeMillis <= Birthdays.toMillis(today)
+            override fun isSelectableYear(year: Int) = year <= today.year
+        }
+    )
+    DatePickerDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(
+                onClick = { state.selectedDateMillis?.let(onConfirm) },
+                enabled = state.selectedDateMillis != null
+            ) { Text("Set") }
+        },
+        dismissButton = {
+            if (initialMillis != null) TextButton(onClick = onClear) { Text("Remove") }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    ) {
+        DatePicker(state = state)
+    }
+}
+
 @Composable
 fun StatTile(
     value: String,
@@ -331,13 +450,19 @@ fun StatTile(
             .padding(vertical = 14.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(value, style = MaterialTheme.typography.headlineSmall, color = accent, fontWeight = FontWeight.Bold)
+        Text(
+            value,
+            style = MaterialTheme.typography.headlineSmall,
+            color = accent.readableOn(MaterialTheme.colorScheme.surfaceContainer),
+            fontWeight = FontWeight.Bold
+        )
         Spacer(Modifier.height(2.dp))
         Text(
             label,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
+            textAlign = TextAlign.Center,
+            maxLines = 2
         )
     }
 }
@@ -345,7 +470,8 @@ fun StatTile(
 /**
  * A month of squares: filled where a photo exists, outlined on a scheduled day that was
  * missed, and faint on days the project isn't scheduled for. Makes a part-time schedule
- * (and any gaps in it) obvious at a glance.
+ * (and any gaps in it) obvious at a glance. Today is ringed, and any day up to today can
+ * be tapped.
  */
 @Composable
 fun MonthGrid(
@@ -354,9 +480,12 @@ fun MonthGrid(
     skippedDays: Set<Long>,
     activeDaysMask: Int,
     accent: Color,
+    /** Day of the first photo. Nothing before it was "missed" - the project hadn't started. */
+    firstDay: LocalDate? = null,
     today: LocalDate = LocalDate.now(),
     onDayClick: (LocalDate) -> Unit = {}
 ) {
+    val onAccent = contentColorOn(accent)
     val firstOfMonth = month.withDayOfMonth(1)
     val daysInMonth = month.lengthOfMonth()
     val leadingBlanks = firstOfMonth.dayOfWeek.value - 1   // Monday-first grid
@@ -387,10 +516,21 @@ fun MonthGrid(
                         val scheduled = activeDaysMask and (1 shl (date.dayOfWeek.value - 1)) != 0
                         val skipped = skippedDays.contains(epochDay)
                         val future = date.isAfter(today)
+                        val isToday = date.isEqual(today)
+                        val beforeStart = firstDay == null || date.isBefore(firstDay)
+                        val status = when {
+                            captured -> "photo taken"
+                            future -> "upcoming"
+                            skipped -> "skipped"
+                            !scheduled -> "rest day"
+                            isToday -> "not taken yet"
+                            beforeStart -> "no photo"
+                            else -> "missed"
+                        }
 
                         val background = when {
                             captured -> accent
-                            !scheduled || future -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            !scheduled || future || isToday || (beforeStart && !skipped) -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                             skipped -> MaterialTheme.colorScheme.surfaceVariant
                             else -> MaterialTheme.colorScheme.error.copy(alpha = 0.22f)
                         }
@@ -400,14 +540,30 @@ fun MonthGrid(
                                 .aspectRatio(1f)
                                 .clip(RoundedCornerShape(7.dp))
                                 .background(background)
-                                .clickable(enabled = captured) { onDayClick(date) },
+                                .then(
+                                    when {
+                                        isToday -> Modifier.border(1.5.dp, accent, RoundedCornerShape(7.dp))
+                                        skipped && !captured -> Modifier.border(
+                                            1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(7.dp)
+                                        )
+                                        else -> Modifier
+                                    }
+                                )
+                                .clickable(enabled = !future) { onDayClick(date) }
+                                .clearAndSetSemantics {
+                                    contentDescription = "$dayOfMonth, $status"
+                                    if (!future) onClick { onDayClick(date); true }
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 dayOfMonth.toString(),
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (captured) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = when {
+                                    captured -> onAccent
+                                    future -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
                             )
                         }
                     } else {

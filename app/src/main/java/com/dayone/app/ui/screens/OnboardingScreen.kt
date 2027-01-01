@@ -1,11 +1,8 @@
 package com.dayone.app.ui.screens
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,7 +14,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -37,17 +36,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.dayone.app.notify.ReminderNotifier
+import com.dayone.app.ui.components.hasPermission
+import com.dayone.app.ui.components.openNotificationSettings
+import com.dayone.app.ui.components.rememberPermissionRequest
 
 /**
  * First-run flow: what the app is, what it does with your photos, the terms, and the two
@@ -62,36 +68,37 @@ fun OnboardingScreen(
     viewModel: SettingsViewModel = viewModel()
 ) {
     val context = LocalContext.current
-    var accepted by remember { mutableStateOf(false) }
-    var page by remember { mutableStateOf(0) }
-
-    var cameraGranted by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    // Saved, because reading the terms leaves this screen: coming back used to start the
+    // intro over with the box unticked again.
+    var accepted by rememberSaveable {
+        mutableStateOf(viewModel.settings.value.acceptedTermsVersion >= Legal.TERMS_VERSION)
     }
-    var notificationsGranted by remember {
-        mutableStateOf(
-            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-                PackageManager.PERMISSION_GRANTED
-        )
+    // Someone already using the app only needs to hear what changed in the terms.
+    val returning = rememberSaveable { viewModel.settings.value.onboardingComplete && !accepted }
+    var page by rememberSaveable { mutableIntStateOf(if (returning) 1 else 0) }
+    BackHandler(enabled = page > 0 && !returning) { page-- }
+
+    var cameraGranted by remember { mutableStateOf(context.hasPermission(Manifest.permission.CAMERA)) }
+    var notificationsGranted by remember { mutableStateOf(ReminderNotifier.canPostNotifications(context)) }
+
+    // Either can also be switched on in system Settings, so look again on the way back.
+    LifecycleResumeEffect(Unit) {
+        cameraGranted = context.hasPermission(Manifest.permission.CAMERA)
+        notificationsGranted = ReminderNotifier.canPostNotifications(context)
+        onPauseOrDispose { }
     }
 
-    val cameraLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> cameraGranted = granted }
-
-    val notificationLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted -> notificationsGranted = granted }
+    val askForCamera = rememberPermissionRequest(Manifest.permission.CAMERA) { cameraGranted = it }
+    val askForNotifications = rememberPermissionRequest(Manifest.permission.POST_NOTIFICATIONS) {
+        notificationsGranted = it
+    }
 
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
+                .systemBarsPadding()
                 .padding(horizontal = 28.dp, vertical = 32.dp)
         ) {
             Box(
@@ -128,10 +135,13 @@ fun OnboardingScreen(
                 }
 
                 1 -> {
-                    Text("Before you start", style = MaterialTheme.typography.headlineMedium)
+                    Text(
+                        if (returning) "The privacy policy has changed" else "Before you start",
+                        style = MaterialTheme.typography.headlineMedium
+                    )
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        Legal.SUMMARY,
+                        if (returning) Legal.WHATS_CHANGED else Legal.SUMMARY,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -139,7 +149,14 @@ fun OnboardingScreen(
                     Row(verticalAlignment = Alignment.Top) {
                         Checkbox(checked = accepted, onCheckedChange = { accepted = it })
                         Column(modifier = Modifier.padding(top = 12.dp)) {
-                            Text("I agree to the Terms of Use and Privacy Policy.")
+                            Text(
+                                "I agree to the Terms of Use and Privacy Policy.",
+                                modifier = Modifier.toggleable(
+                                    value = accepted,
+                                    role = Role.Checkbox,
+                                    onValueChange = { accepted = it }
+                                )
+                            )
                             Row {
                                 TextButton(onClick = onOpenTerms) { Text("Terms") }
                                 TextButton(onClick = onOpenPrivacy) { Text("Privacy") }
@@ -161,7 +178,7 @@ fun OnboardingScreen(
                         title = "Camera",
                         rationale = "Needed to take the photo. Used only while the capture screen is open.",
                         granted = cameraGranted,
-                        onGrant = { cameraLauncher.launch(Manifest.permission.CAMERA) }
+                        onGrant = askForCamera
                     )
                     Spacer(Modifier.height(12.dp))
                     PermissionCard(
@@ -170,7 +187,10 @@ fun OnboardingScreen(
                         granted = notificationsGranted,
                         onGrant = {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                askForNotifications()
+                            } else {
+                                // No prompt exists before Android 13; only the app's switch can be off.
+                                context.openNotificationSettings()
                             }
                         }
                     )
@@ -183,12 +203,10 @@ fun OnboardingScreen(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                AnimatedVisibility(visible = page > 0) {
-                    OutlinedButton(onClick = { page-- }) { Text("Back") }
-                }
+                if (page > 0 && !returning) OutlinedButton(onClick = { page-- }) { Text("Back") }
                 Button(
                     onClick = {
-                        if (page < 2) {
+                        if (page < 2 && !returning) {
                             page++
                         } else {
                             viewModel.completeOnboarding()
@@ -196,7 +214,7 @@ fun OnboardingScreen(
                         }
                     },
                     enabled = page != 1 || accepted,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.weight(1f)
                 ) {
                     Text(
                         when (page) {
@@ -208,6 +226,7 @@ fun OnboardingScreen(
                 }
             }
 
+            if (returning) return@Column
             Spacer(Modifier.height(16.dp))
             Text(
                 "Step ${page + 1} of 3",
@@ -269,7 +288,7 @@ private fun PermissionCard(
                 tint = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.size(14.dp))
-            Column(modifier = Modifier.fillMaxWidth(0.72f)) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.titleSmall)
                 Text(
                     rationale,
@@ -277,7 +296,7 @@ private fun PermissionCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(Modifier.fillMaxWidth(0.02f))
+            Spacer(Modifier.size(8.dp))
             if (granted) {
                 Text("Granted", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
             } else {

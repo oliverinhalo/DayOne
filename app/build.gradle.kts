@@ -13,8 +13,9 @@ android {
         applicationId = "com.dayone.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.3"
+        versionCode = 6
+        versionName = "2.4"
+        buildConfigField("boolean", "SELF_UPDATE", "true")
     }
 
     signingConfigs {
@@ -41,6 +42,13 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.getByName("debug")
         }
+        // For the .aab uploaded to Google Play: the same app without the self-updater, which
+        // Play doesn't allow. See src/play/AndroidManifest.xml.
+        create("play") {
+            initWith(getByName("release"))
+            buildConfigField("boolean", "SELF_UPDATE", "false")
+            matchingFallbacks += "release"
+        }
         debug {
             isMinifyEnabled = false
             // NOTE: no applicationIdSuffix. Debug and release share one package name so
@@ -62,11 +70,30 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        // Robolectric reads the real manifest and resources.
+        unitTests.isIncludeAndroidResources = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+}
+
+// Robolectric normally downloads its Android image in the middle of the test run. Resolving
+// it as a dependency instead means it is cached, and a slow mirror can't fail the tests.
+val robolectricSdk: Configuration by configurations.creating { isTransitive = false }
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdk")
+val copyRobolectricSdk by tasks.registering(Sync::class) {
+    from(robolectricSdk)
+    into(robolectricSdkDir)
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(copyRobolectricSdk)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.path)
 }
 
 dependencies {
@@ -114,6 +141,11 @@ dependencies {
     // (see the video/ package) - no third party library, no network access.
 
     testImplementation("junit:junit:4.13.2")
+    // Runs the database, settings, backup and alarm code for real without a device.
+    testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation("androidx.test:core:1.6.1")
+    // Android 14, matching the sdk = [34] the tests ask for and the Robolectric version above.
+    robolectricSdk("org.robolectric:android-all-instrumented:14-robolectric-10818077-i6")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

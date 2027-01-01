@@ -8,8 +8,14 @@ is the paperwork side of a release.
 Play takes an App Bundle, not an APK:
 
 ```bash
-./gradlew :app:bundleRelease     # app/build/outputs/bundle/release/app-release.aab
+./gradlew :app:bundlePlay     # app/build/outputs/bundle/play/app-play.aab
 ```
+
+**Upload the `play` bundle, never `bundleRelease`.** The release build updates itself from
+GitHub, which Play's device-and-network-abuse policy doesn't allow. The `play` build type
+leaves the updater out, and with it the `INTERNET` and `REQUEST_INSTALL_PACKAGES`
+permissions (`app/src/play/AndroidManifest.xml`), so everything below about having no
+network access is true of it.
 
 The `Release APK` workflow attaches both the `.apk` (for sideloading) and the `.aab` (for
 Play) to every GitHub release.
@@ -95,13 +101,13 @@ same text ships inside the app under Settings → Privacy policy.
 
 `USE_EXACT_ALARM` is deliberately **not** declared — Play restricts it to alarm-clock and
 calendar apps, and declaring it here would risk rejection. No `INTERNET` permission is
-declared, and it is explicitly removed from the merged manifest.
+declared in the `play` build, and it is explicitly removed from the merged manifest.
 
 ## Pre-launch checklist
 
 - [ ] `versionCode` bumped above the last upload
 - [ ] `./gradlew :app:testDebugUnitTest :app:lintDebug` clean
-- [ ] `./gradlew :app:bundleRelease` succeeds
+- [ ] `./gradlew :app:bundlePlay` succeeds, and the bundle has no `INTERNET` permission
 - [ ] Terms and privacy text in `LegalText.kt` match `TERMS.md` / `PRIVACY.md`
 - [ ] Onboarding shows, terms acceptance sticks across a restart
 - [ ] Tested on a real device: capture, reminder firing, video export, backup + restore

@@ -4,8 +4,13 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.dayone.app.data.db.PhotoEntry
 import com.dayone.app.data.db.Project
 import java.io.File
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /**
  * Copies photos already sitting in a project's private folder out into the gallery, at
@@ -25,13 +30,33 @@ object GalleryMigrator {
     fun galleryPathFor(project: Project): String =
         "${Environment.DIRECTORY_PICTURES}/${folderFor(project)}"
 
+    /** The one route into the gallery for a single photo, whether captured, imported or migrated. */
+    fun copyToGallery(context: Context, project: Project, entry: PhotoEntry): Boolean {
+        val file = File(entry.filePath)
+        return MediaStoreSaver.saveImage(
+            context = context,
+            source = file,
+            displayName = file.name,
+            subFolder = folderFor(project),
+            takenAt = takenAt(entry)
+        ) != null
+    }
+
+    /** The real moment if the photo was shot on its own day; noon for one filled in later. */
+    fun takenAt(entry: PhotoEntry): LocalDateTime {
+        val day = LocalDate.ofEpochDay(entry.dateEpochDay)
+        val captured = Instant.ofEpochMilli(entry.capturedAtMillis)
+            .atZone(ZoneId.systemDefault()).toLocalDateTime()
+        return if (captured.toLocalDate() == day) captured else day.atTime(12, 0)
+    }
+
     /**
      * @param onProgress 0f..1f across [entries]
      */
     fun migrate(
         context: Context,
         project: Project,
-        files: List<File>,
+        entries: List<PhotoEntry>,
         onProgress: (Float) -> Unit = {}
     ): Result {
         val subFolder = folderFor(project)
@@ -41,17 +66,17 @@ object GalleryMigrator {
         var alreadyThere = 0
         var failed = 0
 
-        files.forEachIndexed { index, file ->
+        entries.forEachIndexed { index, entry ->
+            val file = File(entry.filePath)
             val displayName = file.name
             when {
                 !file.exists() -> failed++
                 existing.contains(displayName) -> alreadyThere++
                 else -> {
-                    val saved = MediaStoreSaver.saveImage(context, file, displayName, subFolder)
-                    if (saved != null) copied++ else failed++
+                    if (copyToGallery(context, project, entry)) copied++ else failed++
                 }
             }
-            onProgress((index + 1).toFloat() / files.size.coerceAtLeast(1))
+            onProgress((index + 1).toFloat() / entries.size.coerceAtLeast(1))
         }
 
         return Result(copied, alreadyThere, failed, galleryPathFor(project))

@@ -6,6 +6,7 @@
 <full-backup-content>
     <include domain="database" path="." />
     <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="dayone_updates.xml" />
     <include domain="external" path="DayOne/" />
     <exclude domain="external" path="DayOne/exports/" />
 </full-backup-content>

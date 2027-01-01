@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -42,6 +43,8 @@ object ExportManager {
         data class Cancelled(val projectId: Long) : State
     }
 
+    private const val PARTIAL_SUFFIX = ".partial"
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _state = MutableStateFlow<State>(State.Idle)
     val state: StateFlow<State> = _state.asStateFlow()
@@ -56,9 +59,10 @@ object ExportManager {
         project: Project,
         entries: List<PhotoEntry>,
         options: OverlayOptions,
-        settings: AppSettings
+        settings: AppSettings,
+        dayNumbers: Map<Long, Int> = emptyMap()
     ) {
-        if (isRunning) return
+        if (isRunning || entries.isEmpty()) return
         val appContext = context.applicationContext
         cancelRequested = false
         _state.value = State.Running(project.id, 0f)
@@ -69,7 +73,10 @@ object ExportManager {
             val exportsDir = File(appContext.getExternalFilesDir(null), "DayOne/exports").apply { mkdirs() }
             val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
             val displayName = "${project.folderName}_$stamp.mp4"
-            val outFile = File(exportsDir, displayName)
+            val finished = File(exportsDir, displayName)
+            // Only given its real name once complete, so a file called .mp4 always plays.
+            exportsDir.listFiles { file -> file.name.endsWith(PARTIAL_SUFFIX) }?.forEach { it.delete() }
+            val outFile = File(exportsDir, displayName + PARTIAL_SUFFIX)
 
             try {
                 val ordered = if (settings.videoNewestFirst) entries.reversed() else entries
@@ -85,6 +92,7 @@ object ExportManager {
                     project = project,
                     entries = ordered,
                     options = options,
+                    dayNumbers = dayNumbers,
                     outFile = outFile,
                     isCancelled = { cancelRequested },
                     onProgress = { progress ->
@@ -97,10 +105,13 @@ object ExportManager {
                     return@launch
                 }
 
+                finished.delete()
+                if (!outFile.renameTo(finished)) throw IOException("Could not save the finished video")
+
                 var displayPath = "DayOne/exports/$displayName"
                 var inGallery = false
                 if (settings.videoSaveToGallery) {
-                    val saved = MediaStoreSaver.saveVideo(appContext, outFile, displayName)
+                    val saved = MediaStoreSaver.saveVideo(appContext, finished, displayName)
                     if (saved != null) {
                         displayPath = saved.displayPath
                         inGallery = true
@@ -110,7 +121,7 @@ object ExportManager {
                 _state.value = State.Done(
                     projectId = project.id,
                     shareUri = FileProvider.getUriForFile(
-                        appContext, "${appContext.packageName}.fileprovider", outFile
+                        appContext, "${appContext.packageName}.fileprovider", finished
                     ),
                     displayPath = displayPath,
                     inGallery = inGallery

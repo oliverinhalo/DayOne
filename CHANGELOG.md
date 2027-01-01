@@ -1,3 +1,73 @@
+# DayOne 2.4
+
+Installs over 2.3 and keeps every project, photo, note, streak and setting. You'll be asked
+to accept the privacy policy again, once, because this version can use the internet for
+the first time - see the next section.
+
+## DayOne updates itself
+
+- **New versions are found and downloaded for you.** When you open the app it looks at this
+  releases page, at most twice a day, and downloads a newer version over Wi-Fi. On mobile
+  data it asks first.
+- **Installing** needs one switch the first time, Android's "allow from this source". After
+  that, on Android 12 and later, updates go in by themselves overnight while the screen is
+  off. Older versions of Android ask you each time.
+- **Settings -> About -> Updates** has a button to check now, and a switch to turn all of it
+  off. With it off, the app contacts GitHub only when you press the button.
+- **Your photos still never leave the phone.** The app refuses secure connections to
+  anything but GitHub, and sends nothing but the request itself. The build for Google Play
+  has no updater and, as before, no internet permission.
+
+## Compare two days
+
+**Compare two days**, on a project's page, puts any two photos on top of each other with a
+line to drag between them. Pick either side from the strip, swap them, or share the pair
+side by side.
+
+## Reminders
+
+- Snoozing was forgotten if Android restarted the app in the meantime, and a repeat could
+  arrive before the snooze was up.
+- Just opening the app ended the day's repeats and cleared the notification.
+- The home screen says so when notifications are switched off, since reminders can't work.
+
+## Taking the photo
+
+- New projects save exactly the square outlined on screen. Existing projects keep framing
+  the way they always have; **Save exactly what's in the frame** in the project's settings
+  switches them over.
+- Photos taken after turning the phone came out rotated.
+- Pressing back while reviewing a shot returns to the camera instead of losing it.
+- A shot that fails to save now says so. A double tap on the shutter takes one photo.
+- A photo taken before midnight and saved after it goes to the day it was taken.
+- Opening the camera from a notification and pressing back left a blank screen.
+
+## Backup, restore and import
+
+- Backups now carry everything: settings, skipped days, start dates, second reminders,
+  archived projects and framing. Backups from older versions still restore.
+- One unreadable photo no longer stops the whole backup; it is reported instead.
+- Leaving the screen no longer cancels a backup, restore, import or delete.
+- Two projects with the same name are no longer merged on restore.
+- Retaking a photo replaces its gallery copy rather than adding another, and copies are
+  filed under the day they belong to.
+
+## Videos
+
+- Imported photos that were stored sideways are upright.
+- "Day N" is right when a video runs newest first or shows only favourites.
+- Ages are right to the day in every time zone.
+- Your overlay choices are remembered.
+
+## Calendar, streaks and looks
+
+- Days before a project started no longer count as missed. Skipping a day can be undone,
+  and a past missed day can be marked as skipped from the calendar.
+- In the light theme, accent-coloured text was too pale to read comfortably. It is now a
+  darker shade of the accent you chose, and chips and buttons follow your accent too.
+
+---
+
 # DayOne 2.3
 
 ## The overlay stays where you put it

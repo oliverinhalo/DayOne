@@ -10,6 +10,8 @@ import com.dayone.app.data.StreakStats
 import com.dayone.app.data.db.PhotoEntry
 import com.dayone.app.data.db.Project
 import com.dayone.app.notify.ReminderScheduler
+import java.time.LocalDate
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -17,10 +19,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.LocalDate
 
 data class ProjectCardState(
     val project: Project,
@@ -34,6 +34,8 @@ class ProjectListViewModel(app: Application) : AndroidViewModel(app) {
     private val repo get() = getApplication<DayOneApp>().repository
     private val settings get() = getApplication<DayOneApp>().settingsRepository
 
+    val updates get() = getApplication<DayOneApp>().updates
+
     // Skipped days live in SharedPreferences rather than the database, so a manual nudge
     // is what brings them into the derived state.
     private val refreshTrigger = MutableStateFlow(0)
@@ -46,7 +48,7 @@ class ProjectListViewModel(app: Application) : AndroidViewModel(app) {
      * Cards are derived from the live flows, so taking a photo or editing a schedule
      * updates the list immediately without any manual refresh.
      */
-    val cards: StateFlow<List<ProjectCardState>> =
+    private val cards: StateFlow<List<ProjectCardState>?> =
         combine(repo.observeProjects(), repo.observeAllEntries(), refreshTrigger) { projects, entries, _ ->
             val byProject: Map<Long, List<PhotoEntry>> = entries.groupBy { it.projectId }
             val today = LocalDate.now()
@@ -73,14 +75,19 @@ class ProjectListViewModel(app: Application) : AndroidViewModel(app) {
                     doneToday = cards.filter { it.stats.doneToday }.map { it.project.id }.toSet()
                 )
             }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** False until the database has answered, so "No projects yet" doesn't flash up on launch. */
+    val loaded: StateFlow<Boolean> = cards
+        .map { it != null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
 
     val activeCards: StateFlow<List<ProjectCardState>> = cards
-        .map { list -> list.filter { !it.project.archived } }
+        .map { list -> list.orEmpty().filter { !it.project.archived } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val archivedCards: StateFlow<List<ProjectCardState>> = cards
-        .map { list -> list.filter { it.project.archived } }
+        .map { list -> list.orEmpty().filter { it.project.archived } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun renameProject(project: Project, newName: String) {
@@ -90,26 +97,23 @@ class ProjectListViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setArchived(project: Project, archived: Boolean) {
         viewModelScope.launch {
-            repo.updateProject(project.copy(archived = archived))
+            val updated = project.copy(archived = archived)
+            repo.updateProject(updated)
             withContext(Dispatchers.IO) {
                 if (archived) ReminderScheduler.cancelAll(getApplication(), project.id)
-                else ReminderScheduler.scheduleById(getApplication(), project.id)
+                else ReminderScheduler.schedule(getApplication(), updated)
             }
         }
     }
 
-    fun deleteProject(project: Project) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { ReminderScheduler.cancelAll(getApplication(), project.id) }
-            repo.deleteProject(project)
-        }
-    }
+    fun deleteProject(project: Project) = getApplication<DayOneApp>().deleteProject(project)
 
-    fun skipToday(project: Project) {
-        viewModelScope.launch {
-            settings.setSkipped(project.id, LocalDate.now().toEpochDay(), true)
-            withContext(Dispatchers.IO) { ReminderScheduler.markDoneToday(getApplication(), project.id) }
-            refresh()
+    fun setSkippedToday(project: Project, skipped: Boolean) {
+        settings.setSkipped(project.id, LocalDate.now().toEpochDay(), skipped)
+        refresh()
+        viewModelScope.launch(Dispatchers.IO) {
+            if (skipped) ReminderScheduler.markDoneToday(getApplication(), project.id)
+            else ReminderScheduler.resumeToday(getApplication(), project)
         }
     }
 }
