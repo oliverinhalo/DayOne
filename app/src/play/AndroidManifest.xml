@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Google Play build. Play delivers updates itself and doesn't accept apps that install
+  their own, so the updater's permissions are taken out - and with them, as before the
+  updater existed, any way for this build to reach the network.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" tools:node="remove" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove" />
+    <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" tools:node="remove" />
+
+    <application>
+        <receiver android:name="com.dayone.app.update.UpdateReceiver" tools:node="remove" />
+    </application>
+</manifest>

@@ -23,7 +23,7 @@ object ShortcutPublisher {
             val ordered = projects
                 .filterNot { it.archived }
                 .sortedBy { doneToday.contains(it.id) }      // outstanding ones first
-                .take(MAX_SHORTCUTS)
+                .take(minOf(MAX_SHORTCUTS, ShortcutManagerCompat.getMaxShortcutCountPerActivity(context)))
 
             val shortcuts = ordered.map { project ->
                 ShortcutInfoCompat.Builder(context, "capture_${project.id}")
@@ -38,8 +38,7 @@ object ShortcutPublisher {
                     )
                     .build()
             }
-            ShortcutManagerCompat.removeAllDynamicShortcuts(context)
-            if (shortcuts.isNotEmpty()) ShortcutManagerCompat.addDynamicShortcuts(context, shortcuts)
+            ShortcutManagerCompat.setDynamicShortcuts(context, shortcuts)
         }
     }
 }

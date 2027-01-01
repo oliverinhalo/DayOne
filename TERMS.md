@@ -2,7 +2,7 @@
 
 # Terms of Use
 
-Last updated: September 2026
+Last updated: January 2027
 
 1. What DayOne is
 DayOne is an offline camera and journal app for taking one photo a day and turning
@@ -10,7 +10,7 @@ those photos into a timelapse. It is provided as-is, for personal use.
 
 2. Your content is yours
 Every photo, note and video you make with DayOne belongs to you. The app claims no
-rights over any of it. Because the app is entirely offline, the developer has no
+rights over any of it. Because all of it stays on your device, the developer has no
 copy of and no access to anything you create.
 
 3. Your responsibilities

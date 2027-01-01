@@ -1,14 +1,7 @@
 package com.dayone.app.ui.screens
 
 import android.app.Application
-import android.content.Context
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -16,7 +9,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -27,39 +19,42 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DatePicker
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dayone.app.DayOneApp
+import com.dayone.app.data.Birthdays
 import com.dayone.app.data.GalleryMigrator
+import com.dayone.app.data.JobState
 import com.dayone.app.data.db.Project
 import com.dayone.app.data.db.Weekdays
 import com.dayone.app.notify.ReminderScheduler
+import com.dayone.app.ui.components.AccentPicker
+import com.dayone.app.ui.components.BirthdayDialog
 import com.dayone.app.ui.components.ChoiceRow
 import com.dayone.app.ui.components.ConfirmDialog
 import com.dayone.app.ui.components.SectionHeader
@@ -69,22 +64,18 @@ import com.dayone.app.ui.components.SliderRow
 import com.dayone.app.ui.components.SwitchRow
 import com.dayone.app.ui.components.TimePickerDialog
 import com.dayone.app.ui.components.WeekdayPicker
+import com.dayone.app.ui.components.rememberSharedStorageAction
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.time.Instant
-import java.time.LocalDate
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-
-private val projectPalette = listOf(
-    0xFF00E5A0.toInt(), 0xFF4FC3F7.toInt(), 0xFFFFB74D.toInt(),
-    0xFFF06292.toInt(), 0xFFBA68C8.toInt(), 0xFFFFD54F.toInt(),
-    0xFF81C784.toInt(), 0xFFFF8A65.toInt()
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,10 +86,16 @@ fun ProjectSettingsScreen(
     viewModel: ProjectSettingsViewModel = viewModel()
 ) {
     LaunchedEffect(projectId) { viewModel.load(projectId) }
-    val context = LocalContext.current
     val project by viewModel.project.collectAsStateWithLifecycle()
     val storage by viewModel.storageLabel.collectAsStateWithLifecycle()
-    val galleryCopy by viewModel.galleryCopy.collectAsStateWithLifecycle()
+    val exactFrame by viewModel.exactFrame.collectAsStateWithLifecycle()
+    val galleryJobs by viewModel.jobs.gallery.collectAsStateWithLifecycle()
+    val galleryCopy = galleryJobs[projectId] ?: JobState.Idle
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val withSharedStorage = rememberSharedStorageAction(
+        onDenied = { scope.launch { snackbarHostState.showSnackbar("DayOne needs the storage permission to do that") } }
+    )
 
     var showTimePicker by remember { mutableStateOf(false) }
     var showSecondTimePicker by remember { mutableStateOf(false) }
@@ -110,13 +107,14 @@ fun ProjectSettingsScreen(
 
     // The name field edits a local draft and saves shortly after typing stops, rather
     // than writing to the database on every keystroke.
-    var nameDraft by remember(current.id) { mutableStateOf(current.name) }
+    var nameDraft by rememberSaveable(current.id) { mutableStateOf(current.name) }
     LaunchedEffect(nameDraft) {
-        if (nameDraft != current.name && nameDraft.isNotBlank()) {
-            kotlinx.coroutines.delay(400)
-            viewModel.save(context, current.copy(name = nameDraft.trim()))
-        }
+        delay(400)
+        viewModel.rename(nameDraft)
     }
+    // Leaving inside those 400ms used to drop the last few letters typed.
+    val latestName by rememberUpdatedState(nameDraft)
+    DisposableEffect(Unit) { onDispose { viewModel.rename(latestName) } }
 
     Scaffold(
         topBar = {
@@ -128,7 +126,8 @@ fun ProjectSettingsScreen(
                     }
                 }
             )
-        }
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         Column(
             modifier = Modifier
@@ -145,36 +144,24 @@ fun ProjectSettingsScreen(
                         onValueChange = { nameDraft = it },
                         label = { Text("Name") },
                         singleLine = true,
+                        isError = nameDraft.isBlank(),
+                        supportingText = if (nameDraft.isBlank()) {
+                            { Text("A project needs a name") }
+                        } else null,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(16.dp))
                     Text("Accent colour", style = MaterialTheme.typography.bodyLarge)
                     Spacer(Modifier.height(10.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        projectPalette.forEach { argb ->
-                            val selected = current.colorArgb == argb
-                            Box(
-                                modifier = Modifier
-                                    .size(if (selected) 36.dp else 30.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(argb))
-                                    .border(
-                                        width = if (selected) 3.dp else 0.dp,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        shape = CircleShape
-                                    )
-                                    .clickable { viewModel.save(context, current.copy(colorArgb = argb)) }
-                            )
-                        }
-                    }
+                    AccentPicker(
+                        selected = current.colorArgb,
+                        onSelect = { argb -> viewModel.edit { it.copy(colorArgb = argb) } }
+                    )
                 }
                 SettingRow(
                     title = "Birthday",
                     subtitle = current.birthDateMillis
-                        ?.let {
-                            Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
-                                .format(DateTimeFormatter.ofPattern("d MMMM yyyy"))
-                        }
+                        ?.let { Birthdays.toDate(it).format(DateTimeFormatter.ofPattern("d MMMM yyyy")) }
                         ?: "Not set - needed for the age overlay in videos",
                     icon = Icons.Default.Cake,
                     onClick = { showBirthdayPicker = true }
@@ -189,7 +176,7 @@ fun ProjectSettingsScreen(
                     subtitle = if (current.reminderEnabled) "On" else "Off",
                     checked = current.reminderEnabled,
                     icon = Icons.Default.Notifications
-                ) { value -> viewModel.save(context, current.copy(reminderEnabled = value)) }
+                ) { value -> viewModel.edit { it.copy(reminderEnabled = value) } }
 
                 SettingRow(
                     title = "Reminder time",
@@ -208,7 +195,7 @@ fun ProjectSettingsScreen(
                     trailing = {
                         if (current.secondReminderMinuteOfDay != null) {
                             TextButton(onClick = {
-                                viewModel.save(context, current.copy(secondReminderMinuteOfDay = null))
+                                viewModel.edit { it.copy(secondReminderMinuteOfDay = null) }
                             }) { Text("Clear") }
                         }
                     }
@@ -229,7 +216,7 @@ fun ProjectSettingsScreen(
                             // Never let every day be switched off - that would silently
                             // disable the project without saying so.
                             if (Weekdays.count(mask) > 0) {
-                                viewModel.save(context, current.copy(activeDaysMask = mask))
+                                viewModel.edit { it.copy(activeDaysMask = mask) }
                             }
                         }
                     )
@@ -244,13 +231,14 @@ fun ProjectSettingsScreen(
                     checked = current.nagEnabled,
                     enabled = current.reminderEnabled,
                     icon = Icons.Default.Repeat
-                ) { value -> viewModel.save(context, current.copy(nagEnabled = value)) }
+                ) { value -> viewModel.edit { it.copy(nagEnabled = value) } }
                 ChoiceRow(
                     title = "Repeat every",
                     options = listOf(15, 30, 45, 60, 120, 180),
                     selected = current.nagIntervalMinutes,
+                    enabled = current.nagEnabled && current.reminderEnabled,
                     label = { if (it >= 60) "${it / 60}h" else "${it}m" },
-                    onSelect = { minutes -> viewModel.save(context, current.copy(nagIntervalMinutes = minutes)) }
+                    onSelect = { minutes -> viewModel.edit { it.copy(nagIntervalMinutes = minutes) } }
                 )
                 SettingRow(
                     title = "Stop reminding at",
@@ -267,7 +255,7 @@ fun ProjectSettingsScreen(
                     title = "Auto-centre on your face",
                     subtitle = "Crops each photo so your face lands in the same place every day",
                     checked = current.autoCropFace
-                ) { value -> viewModel.save(context, current.copy(autoCropFace = value)) }
+                ) { value -> viewModel.edit { it.copy(autoCropFace = value) } }
                 SliderRow(
                     title = "Crop tightness",
                     valueLabel = "${(current.headFraction * 100).toInt()}%",
@@ -275,8 +263,8 @@ fun ProjectSettingsScreen(
                     range = 0.25f..0.7f,
                     steps = 8,
                     enabled = current.autoCropFace,
-                    onValueChange = { value -> viewModel.saveLocal(current.copy(headFraction = value)) },
-                    onValueChangeFinished = { viewModel.commit(context) }
+                    onValueChange = { value -> viewModel.preview { it.copy(headFraction = value) } },
+                    onValueChangeFinished = { viewModel.commit() }
                 )
                 Text(
                     "Higher means your head fills more of the frame. The guide oval on the capture screen matches this.",
@@ -284,6 +272,12 @@ fun ProjectSettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                 )
+                SwitchRow(
+                    title = "Save exactly what's in the frame",
+                    subtitle = "For photos with no face centring. Off keeps the slightly wider crop that older " +
+                        "versions saved, so new photos still match your existing ones",
+                    checked = exactFrame
+                ) { value -> viewModel.setExactFrame(value) }
             }
 
             // ------------------------------------------------------------ danger
@@ -297,16 +291,16 @@ fun ProjectSettingsScreen(
                 SettingRow(
                     title = "Copy this project to your gallery",
                     subtitle = when (val state = galleryCopy) {
-                        is MigrationState.Running -> "Copying ${(state.progress * 100).toInt()}%..."
-                        is MigrationState.Done -> state.summary
+                        is JobState.Running -> "Copying ${(state.progress * 100).toInt()}%..."
+                        is JobState.Done -> state.summary
                         else -> "Puts its photos in Pictures/${GalleryMigrator.folderFor(current)}, " +
                             "where Gallery and Files can see them"
                     },
                     icon = Icons.Default.PhotoLibrary,
-                    enabled = galleryCopy !is MigrationState.Running,
-                    onClick = { viewModel.copyToGallery(context) },
+                    enabled = galleryCopy !is JobState.Running,
+                    onClick = { withSharedStorage { viewModel.jobs.copyToGallery(current) } },
                     trailing = {
-                        if (galleryCopy is MigrationState.Running) {
+                        if (galleryCopy is JobState.Running) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                         }
                     }
@@ -329,7 +323,7 @@ fun ProjectSettingsScreen(
             initialMinuteOfDay = current.reminderMinuteOfDay,
             onDismiss = { showTimePicker = false },
             onConfirm = { minute ->
-                viewModel.save(context, current.copy(reminderMinuteOfDay = minute))
+                viewModel.edit { it.copy(reminderMinuteOfDay = minute) }
                 showTimePicker = false
             }
         )
@@ -341,7 +335,7 @@ fun ProjectSettingsScreen(
             initialMinuteOfDay = current.secondReminderMinuteOfDay ?: 1140,
             onDismiss = { showSecondTimePicker = false },
             onConfirm = { minute ->
-                viewModel.save(context, current.copy(secondReminderMinuteOfDay = minute))
+                viewModel.edit { it.copy(secondReminderMinuteOfDay = minute) }
                 showSecondTimePicker = false
             }
         )
@@ -353,31 +347,25 @@ fun ProjectSettingsScreen(
             initialMinuteOfDay = current.nagUntilMinuteOfDay,
             onDismiss = { showNagUntilPicker = false },
             onConfirm = { minute ->
-                viewModel.save(context, current.copy(nagUntilMinuteOfDay = minute))
+                viewModel.edit { it.copy(nagUntilMinuteOfDay = minute) }
                 showNagUntilPicker = false
             }
         )
     }
 
     if (showBirthdayPicker) {
-        val state = rememberDatePickerState(
-            initialSelectedDateMillis = current.birthDateMillis ?: defaultBirthdayMillis(),
-            yearRange = 1900..LocalDate.now().year
-        )
-        DatePickerDialog(
-            onDismissRequest = { showBirthdayPicker = false },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.save(context, current.copy(birthDateMillis = state.selectedDateMillis))
-                    showBirthdayPicker = false
-                }) { Text("Set") }
+        BirthdayDialog(
+            initialMillis = current.birthDateMillis,
+            onDismiss = { showBirthdayPicker = false },
+            onClear = {
+                viewModel.edit { it.copy(birthDateMillis = null) }
+                showBirthdayPicker = false
             },
-            dismissButton = {
-                TextButton(onClick = { showBirthdayPicker = false }) { Text("Cancel") }
+            onConfirm = { millis ->
+                viewModel.edit { it.copy(birthDateMillis = millis) }
+                showBirthdayPicker = false
             }
-        ) {
-            DatePicker(state = state)
-        }
+        )
     }
 
     if (showDeleteDialog) {
@@ -387,7 +375,7 @@ fun ProjectSettingsScreen(
             confirmLabel = "Delete",
             destructive = true,
             onConfirm = {
-                viewModel.delete(context, current)
+                viewModel.delete()
                 onDeleted()
             },
             onDismiss = { showDeleteDialog = false }
@@ -400,7 +388,11 @@ private fun formatMinute(minuteOfDay: Int): String =
 
 class ProjectSettingsViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val repo get() = getApplication<DayOneApp>().repository
+    private val dayOne get() = getApplication<DayOneApp>()
+    private val repo get() = dayOne.repository
+    private val settings get() = dayOne.settingsRepository
+
+    val jobs get() = dayOne.jobs
 
     private val _project = MutableStateFlow<Project?>(null)
     val project: StateFlow<Project?> = _project.asStateFlow()
@@ -408,87 +400,63 @@ class ProjectSettingsViewModel(app: Application) : AndroidViewModel(app) {
     private val _storageLabel = MutableStateFlow("...")
     val storageLabel: StateFlow<String> = _storageLabel.asStateFlow()
 
-    private val _galleryCopy = MutableStateFlow<MigrationState>(MigrationState.Idle)
-    val galleryCopy: StateFlow<MigrationState> = _galleryCopy.asStateFlow()
-
-    /**
-     * Publishes this project's existing photos to the gallery. Anything already there is
-     * skipped, so it can be run whenever new photos have been imported.
-     */
-    fun copyToGallery(context: Context) {
-        val project = _project.value ?: return
-        if (_galleryCopy.value is MigrationState.Running) return
-        val appContext = context.applicationContext
-        _galleryCopy.value = MigrationState.Running(0f)
-
-        viewModelScope.launch {
-            val outcome = runCatching {
-                withContext(Dispatchers.IO) {
-                    val files = repo.getEntries(project.id).map { java.io.File(it.filePath) }
-                    GalleryMigrator.migrate(appContext, project, files) { progress ->
-                        _galleryCopy.value = MigrationState.Running(progress)
-                    }
-                }
-            }
-            _galleryCopy.value = outcome.fold(
-                onSuccess = { result ->
-                    MigrationState.Done(
-                        buildString {
-                            append(if (result.copied == 0) "Nothing new to copy" else "Copied ${result.copied} photo(s) to ${result.folder}")
-                            if (result.alreadyThere > 0) append(" - ${result.alreadyThere} already there")
-                            if (result.failed > 0) append(" - ${result.failed} failed")
-                        }
-                    )
-                },
-                onFailure = { MigrationState.Done("Copy failed: ${it.message}") }
-            )
-        }
-    }
+    private val _exactFrame = MutableStateFlow(false)
+    val exactFrame: StateFlow<Boolean> = _exactFrame.asStateFlow()
 
     private var loadedProjectId = -1L
+    private var deleted = false
+
+    /** One save at a time and in order, so quick edits can't land on disk back to front. */
+    private val saving = Mutex()
 
     fun load(projectId: Long) {
         if (loadedProjectId == projectId) return
         loadedProjectId = projectId
+        _exactFrame.value = settings.savesExactFrame(projectId)
         viewModelScope.launch {
-            _project.value = repo.getProject(projectId)
-            val project = _project.value
-            if (project != null) {
-                val bytes = withContext(Dispatchers.IO) { repo.folderSizeBytes(project) }
-                _storageLabel.value = "%.1f MB".format(bytes / 1_048_576f)
+            val project = repo.getProject(projectId) ?: return@launch
+            _project.value = project
+            val bytes = withContext(Dispatchers.IO) { repo.folderSizeBytes(project) }
+            _storageLabel.value = "%.1f MB".format(bytes / 1_048_576f)
+        }
+    }
+
+    /** Changes what's on screen without hitting the database (used while dragging a slider). */
+    fun preview(transform: (Project) -> Project) {
+        _project.update { it?.let(transform) }
+    }
+
+    /** Applies a change on top of whatever is on screen now, and saves it. */
+    fun edit(transform: (Project) -> Project) {
+        preview(transform)
+        commit()
+    }
+
+    fun rename(name: String) {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || trimmed == _project.value?.name) return
+        edit { it.copy(name = trimmed) }
+    }
+
+    /** Saves what is on screen and re-arms alarms to match. Outlives the screen on purpose. */
+    fun commit() {
+        if (deleted) return
+        dayOne.appScope.launch {
+            saving.withLock {
+                val project = _project.value ?: return@withLock
+                repo.updateProject(project)
+                ReminderScheduler.schedule(dayOne, project)
             }
         }
     }
 
-    /** Updates the on-screen copy without hitting the database (used while dragging a slider). */
-    fun saveLocal(project: Project) {
-        _project.value = project
+    fun setExactFrame(exact: Boolean) {
+        settings.setSavesExactFrame(loadedProjectId, exact)
+        _exactFrame.value = exact
     }
 
-    /** Persists whatever is currently on screen and re-arms alarms to match. */
-    fun commit(context: Context) {
-        val project = _project.value ?: return
-        viewModelScope.launch {
-            repo.updateProject(project)
-            withContext(Dispatchers.IO) { ReminderScheduler.schedule(context, project) }
-        }
-    }
-
-    fun save(context: Context, project: Project) {
-        _project.value = project
-        viewModelScope.launch {
-            repo.updateProject(project)
-            withContext(Dispatchers.IO) {
-                if (project.reminderEnabled) ReminderScheduler.schedule(context, project)
-                else ReminderScheduler.cancelAll(context, project.id)
-            }
-        }
-    }
-
-    fun delete(context: Context, project: Project) {
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { ReminderScheduler.cancelAll(context, project.id) }
-            repo.deleteProject(project)
-        }
+    fun delete() {
+        deleted = true
+        _project.value?.let { dayOne.deleteProject(it) }
     }
 }

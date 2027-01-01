@@ -1,8 +1,6 @@
 package com.dayone.app.ui.screens
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -10,28 +8,37 @@ import androidx.lifecycle.viewModelScope
 import com.dayone.app.DayOneApp
 import com.dayone.app.camera.EdgeMap
 import com.dayone.app.camera.FaceCropper
+import com.dayone.app.camera.FrameGeometry
+import com.dayone.app.camera.PhotoDecoder
 import com.dayone.app.data.AppSettings
 import com.dayone.app.data.GalleryMigrator
 import com.dayone.app.data.GhostReference
-import com.dayone.app.data.MediaStoreSaver
+import com.dayone.app.data.PhotoDates
 import com.dayone.app.data.StreakCalculator
 import com.dayone.app.data.db.PhotoEntry
 import com.dayone.app.data.db.Project
 import com.dayone.app.notify.ReminderScheduler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 
 /** A shot that has been processed but not yet committed, while the user reviews it. */
 data class PendingShot(
     val processedFile: File,
     val preview: ImageBitmap,
-    val face: android.graphics.RectF?
+    val face: android.graphics.RectF?,
+    /** When the shutter went. Kept because "Save" can be pressed after midnight. */
+    val takenAt: LocalDateTime
 )
 
 data class CaptureUiState(
@@ -42,6 +49,7 @@ data class CaptureUiState(
     val alreadyCapturedToday: Boolean = false,
     val dayNumber: Int = 1,
     val streak: Int = 0,
+    /** From the moment the shutter is pressed until the shot is ready, or saved. */
     val saving: Boolean = false,
     val pending: PendingShot? = null,
     val lastSavedEntry: PhotoEntry? = null,
@@ -64,9 +72,13 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
         if (loadedProjectId == projectId && _state.value.project != null) return
         loadedProjectId = projectId
         viewModelScope.launch {
-            val project = repo.getProject(projectId) ?: return@launch
+            val project = repo.getProject(projectId)
+            if (project == null) {
+                _state.update { it.copy(error = "This project no longer exists") }
+                return@launch
+            }
             val entries = repo.getEntries(projectId)
-            val alreadyToday = entries.any { it.dateEpochDay == LocalDate.now().toEpochDay() }
+            val today = LocalDate.now().toEpochDay()
 
             val stats = StreakCalculator.compute(
                 capturedDays = entries.map { it.dateEpochDay }.toSet(),
@@ -74,12 +86,15 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
                 skippedDays = settingsRepo.skippedDays(projectId)
             )
 
-            _state.value = _state.value.copy(
-                project = project,
-                alreadyCapturedToday = alreadyToday,
-                dayNumber = entries.size + 1,
-                streak = stats.current
-            )
+            _state.update {
+                it.copy(
+                    project = project,
+                    alreadyCapturedToday = stats.doneToday,
+                    // A retake is still the same day, not the next one.
+                    dayNumber = entries.count { entry -> entry.dateEpochDay < today } + 1,
+                    streak = stats.current
+                )
+            }
             loadReference(project, entries)
         }
     }
@@ -104,16 +119,16 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
         }
 
         if (entry == null) {
-            _state.value = _state.value.copy(reference = null, referenceOutline = null, referenceLabel = "")
+            _state.update { it.copy(reference = null, referenceOutline = null, referenceLabel = "") }
             return
         }
 
         val (bitmap, outline) = withContext(Dispatchers.Default) {
             val decoded = runCatching {
-                BitmapFactory.decodeFile(
-                    entry.filePath,
-                    BitmapFactory.Options().apply { inSampleSize = 2; inPreferredConfig = Bitmap.Config.ARGB_8888 }
-                )
+                // Squared the way it is shown everywhere else: the overlay box is square, and
+                // an imported portrait photo would otherwise be squashed to fit it.
+                PhotoDecoder.decodeUpright(File(entry.filePath), minSide = REFERENCE_SIZE)
+                    ?.let { PhotoDecoder.centreSquare(it) }
             }.getOrNull()
             // The outline is precomputed once here rather than per frame - a Sobel pass on
             // every recomposition would make the viewfinder stutter.
@@ -121,113 +136,136 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
             decoded to edges
         }
 
-        _state.value = _state.value.copy(
-            reference = bitmap?.asImageBitmap(),
-            referenceOutline = outline?.asImageBitmap(),
-            referenceLabel = LocalDate.ofEpochDay(entry.dateEpochDay).toString()
-        )
+        _state.update {
+            it.copy(
+                reference = bitmap?.asImageBitmap(),
+                referenceOutline = outline?.asImageBitmap(),
+                referenceLabel = LocalDate.ofEpochDay(entry.dateEpochDay).toString()
+            )
+        }
     }
 
     // ---------------------------------------------------------------- capture
 
     /**
+     * The shutter has been pressed. Returns false if a shot is already on its way, so that
+     * a double tap - or a tap during the moment the camera takes to hand the photo over -
+     * doesn't take two.
+     */
+    fun beginCapture(): Boolean {
+        val current = _state.value
+        if (current.saving || current.pending != null || current.project == null) return false
+        _state.update { it.copy(saving = true, error = null) }
+        return true
+    }
+
+    /** The camera gave up. Called from a background thread. */
+    fun captureFailed(rawFile: File, cause: Throwable?) {
+        rawFile.delete()
+        val detail = cause?.message?.takeIf { it.isNotBlank() }
+        _state.update {
+            it.copy(saving = false, error = "The camera couldn't take that photo" + (detail?.let { d -> " ($d)" } ?: ""))
+        }
+    }
+
+    /**
      * Raw capture landed at [rawFile]; face-detect, crop, and either hold it for review
      * or commit it straight away depending on the user's preference.
+     *
+     * @param viewWidth size of the viewfinder the outlined square was drawn on
      */
-    fun processCapture(rawFile: File, reviewFirst: Boolean) {
-        val project = _state.value.project ?: return
-        _state.value = _state.value.copy(saving = true, error = null)
+    fun processCapture(rawFile: File, reviewFirst: Boolean, viewWidth: Int, viewHeight: Int) {
+        val project = _state.value.project
+        if (project == null) {
+            captureFailed(rawFile, null)
+            return
+        }
+        val takenAt = LocalDateTime.now()
+        val exactFrame = settingsRepo.savesExactFrame(project.id)
         viewModelScope.launch {
+            // Processed into the cache first: a discarded retake must not clobber a
+            // photo that is already saved for today.
+            val staged = File(getApplication<Application>().cacheDir, "staged_${System.currentTimeMillis()}.jpg")
             try {
-                // Processed into the cache first: a discarded retake must not clobber a
-                // photo that is already saved for today.
-                val staged = File(getApplication<Application>().cacheDir, "staged_${System.currentTimeMillis()}.jpg")
                 val result = withContext(Dispatchers.Default) {
                     FaceCropper.processAndSave(
                         srcFile = rawFile,
                         outFile = staged,
                         headFraction = project.headFraction,
-                        autoCrop = project.autoCropFace
-                    )
+                        autoCrop = project.autoCropFace,
+                        squareWithoutFace = { width, height ->
+                            if (exactFrame) FrameGeometry.frameInImage(width, height, viewWidth, viewHeight)
+                            else FrameGeometry.legacySquare(width, height)
+                        }
+                    ).also { PhotoDates.stamp(staged, takenAt) }
                 }
-                rawFile.delete()
+                val preview = withContext(Dispatchers.Default) {
+                    PhotoDecoder.decodeUpright(staged, minSide = REFERENCE_SIZE)
+                } ?: throw IllegalStateException("The photo could not be read back")
 
-                if (reviewFirst) {
-                    val preview = withContext(Dispatchers.Default) {
-                        BitmapFactory.decodeFile(
-                            staged.absolutePath,
-                            BitmapFactory.Options().apply { inSampleSize = 2 }
-                        )
-                    }
-                    _state.value = _state.value.copy(
-                        saving = false,
-                        pending = PendingShot(staged, preview.asImageBitmap(), result.face)
-                    )
-                } else {
-                    commit(staged, result.face)
-                }
+                val shot = PendingShot(staged, preview.asImageBitmap(), result.face, takenAt)
+                if (reviewFirst) _state.update { it.copy(saving = false, pending = shot) }
+                else commit(shot)
+            } catch (cancelled: CancellationException) {
+                staged.delete()
+                throw cancelled
             } catch (t: Throwable) {
-                _state.value = _state.value.copy(saving = false, error = t.message ?: "Failed to save photo")
+                staged.delete()
+                _state.update { it.copy(saving = false, error = t.message ?: "Failed to save photo") }
+            } finally {
+                rawFile.delete()
             }
         }
     }
 
     fun confirmPending() {
         val pending = _state.value.pending ?: return
-        _state.value = _state.value.copy(pending = null, saving = true)
-        viewModelScope.launch { commit(pending.processedFile, pending.face) }
+        _state.update { it.copy(pending = null, saving = true, error = null) }
+        viewModelScope.launch { commit(pending) }
     }
 
     fun discardPending() {
         val pending = _state.value.pending ?: return
-        runCatching { pending.processedFile.delete() }
-        _state.value = _state.value.copy(pending = null, saving = false)
+        pending.processedFile.delete()
+        _state.update { it.copy(pending = null, saving = false, error = null) }
     }
 
-    private suspend fun commit(staged: File, face: android.graphics.RectF?) {
-        val project = _state.value.project ?: return
+    /** Runs to the end even if the screen is closed: by now the photo has been accepted. */
+    private suspend fun commit(shot: PendingShot) = withContext(NonCancellable + Dispatchers.IO) {
+        val project = _state.value.project ?: return@withContext
+        val app = getApplication<DayOneApp>()
         try {
-            val today = LocalDate.now()
-            val destination = repo.fileForDay(project, today)
-            withContext(Dispatchers.IO) {
-                destination.parentFile?.mkdirs()
-                staged.copyTo(destination, overwrite = true)
-                staged.delete()
-            }
-
-            val entry = repo.saveEntry(project, today, destination, face)
-
-            if (settingsRepo.current.saveCopyToGallery) {
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        MediaStoreSaver.saveImage(
-                            context = getApplication(),
-                            source = destination,
-                            displayName = destination.name,
-                            subFolder = GalleryMigrator.folderFor(project)
-                        )
-                    }
-                }
-            }
-
-            // Today's photo is done: cancel the repeat reminder until tomorrow.
-            // markDoneToday reads the project back to re-arm tomorrow's alarm, so it
-            // runs on the IO dispatcher rather than blocking the UI thread.
-            withContext(Dispatchers.IO) { ReminderScheduler.markDoneToday(getApplication(), project.id) }
-            settingsRepo.setSkipped(project.id, today.toEpochDay(), false)
-
-            _state.value = _state.value.copy(
-                saving = false,
-                alreadyCapturedToday = true,
-                lastSavedEntry = entry
+            val day = shot.takenAt.toLocalDate()
+            val destination = repo.fileForDay(project, day)
+            repo.writePhoto(destination) { out -> shot.processedFile.inputStream().use { it.copyTo(out) } }
+            val entry = repo.saveEntry(
+                project, day, destination, shot.face,
+                capturedAtMillis = shot.takenAt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
             )
+            shot.processedFile.delete()
+            settingsRepo.setSkipped(project.id, day.toEpochDay(), false)
+
+            // Everything past this point is a bonus; the photo itself is safe.
+            if (settingsRepo.current.saveCopyToGallery) {
+                runCatching { GalleryMigrator.copyToGallery(app, project, entry) }
+            }
+            if (day == LocalDate.now()) runCatching { ReminderScheduler.markDoneToday(app, project.id) }
+
+            _state.update { it.copy(saving = false, alreadyCapturedToday = true, lastSavedEntry = entry) }
         } catch (t: Throwable) {
-            _state.value = _state.value.copy(saving = false, error = t.message ?: "Failed to save photo")
+            // Put the shot back on screen: a full disk shouldn't cost the photo as well.
+            _state.update {
+                it.copy(saving = false, pending = shot, error = "Not saved: ${t.message ?: "unknown error"}")
+            }
         }
     }
 
     fun clearError() {
-        _state.value = _state.value.copy(error = null)
+        _state.update { it.copy(error = null) }
+    }
+
+    override fun onCleared() {
+        _state.value.pending?.processedFile?.delete()
     }
 
     // ---------------------------------------------------------------- overlay controls
@@ -323,4 +361,9 @@ class CaptureViewModel(app: Application) : AndroidViewModel(app) {
     fun setCountdown(seconds: Int) = settingsRepo.update { it.copy(countdownSeconds = seconds) }
 
     fun rememberLens(front: Boolean) = settingsRepo.update { it.copy(useFrontCamera = front) }
+
+    private companion object {
+        /** Shorter side, in pixels, of the photos held in memory for the overlay and review. */
+        const val REFERENCE_SIZE = 720
+    }
 }

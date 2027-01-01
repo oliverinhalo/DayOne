@@ -8,10 +8,8 @@ import android.os.Build
 import com.dayone.app.DayOneApp
 import com.dayone.app.data.StreakCalculator
 import com.dayone.app.data.db.Project
-import kotlinx.coroutines.runBlocking
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.LocalTime
 import java.time.ZoneId
 
 /**
@@ -26,23 +24,37 @@ object ReminderScheduler {
     const val EXTRA_PROJECT_ID = "project_id"
     const val EXTRA_KIND = "kind"
 
+    /** The day a snooze was pressed, so one that runs past midnight doesn't ask about tomorrow. */
+    const val EXTRA_FOR_DAY = "for_day"
+
     const val KIND_DAILY = 0
     const val KIND_NAG = 1
     const val KIND_SECOND = 2
     const val KIND_SNOOZE = 3
 
-    /** Legacy default, still used when a project has no explicit interval. */
-    const val NAG_INTERVAL_MINUTES = 45L
-
     // ---------------------------------------------------------------- scheduling
 
-    fun rescheduleAll(context: Context) {
-        val repo = (context.applicationContext as DayOneApp).repository
-        runBlocking {
-            repo.getAllProjects().forEach { project ->
-                cancelAll(context, project.id)
-                if (project.reminderEnabled && !project.archived) schedule(context, project)
-            }
+    /**
+     * Arms the daily reminders of every project. Safe to run at any time: setting an alarm
+     * that is already set just replaces it.
+     *
+     * It must never cancel a pending repeat or snooze. This runs whenever the process
+     * starts, and a process is exactly what a tap on "Snooze" or a firing alarm starts - an
+     * earlier version cleared everything first, and so cancelled the snooze it was woken to
+     * set, and ended the day's repeats each time the app was opened.
+     */
+    suspend fun armAll(context: Context) {
+        context.repository.getAllProjects().forEach { schedule(context, it) }
+    }
+
+    /**
+     * After a reboot, a clock change or an app update, when Android has dropped the alarms:
+     * also picks today's repeats back up where a photo is still outstanding.
+     */
+    suspend fun rescheduleAll(context: Context) {
+        context.repository.getAllProjects().forEach { project ->
+            schedule(context, project)
+            resumeToday(context, project)
         }
     }
 
@@ -52,62 +64,61 @@ object ReminderScheduler {
             return
         }
         scheduleNextOccurrence(context, project, project.reminderMinuteOfDay, KIND_DAILY)
-        project.secondReminderMinuteOfDay?.let {
-            scheduleNextOccurrence(context, project, it, KIND_SECOND)
-        }
-    }
-
-    /** Convenience for callers that only have an id (e.g. after a notification action). */
-    fun scheduleById(context: Context, projectId: Long) {
-        val repo = (context.applicationContext as DayOneApp).repository
-        runBlocking { repo.getProject(projectId)?.let { schedule(context, it) } }
+        val second = project.secondReminderMinuteOfDay
+        if (second != null) scheduleNextOccurrence(context, project, second, KIND_SECOND)
+        else cancel(context, project.id, KIND_SECOND)
+        if (!project.nagEnabled) cancel(context, project.id, KIND_NAG)
     }
 
     /**
-     * Arms the next firing of [minuteOfDay] on a day this project is actually scheduled
-     * for - today if that time hasn't passed yet, otherwise the next active weekday.
+     * Today needs its photo after all - the skip was undone, or today's photo deleted. If
+     * the day's reminder has already been and gone, this is what starts asking again.
      */
-    private fun scheduleNextOccurrence(context: Context, project: Project, minuteOfDay: Int, kind: Int) {
+    suspend fun resumeToday(context: Context, project: Project) {
+        if (!project.reminderEnabled || project.archived) return
         val now = LocalDateTime.now()
-        val time = LocalTime.of(minuteOfDay / 60, minuteOfDay % 60)
+        val today = now.toLocalDate()
+        val passed = now.hour * 60 + now.minute >= project.reminderMinuteOfDay
+        if (!passed || !isOutstanding(context, project, today)) return
+        scheduleNag(context, project)
+    }
 
-        var candidateDate = LocalDate.now()
-        if (!LocalDateTime.of(candidateDate, time).isAfter(now)) {
-            candidateDate = candidateDate.plusDays(1)
-        }
-        val target = StreakCalculator.nextActiveDay(candidateDate, project.activeDaysMask) ?: return
-        val triggerMillis = LocalDateTime.of(target, time)
-            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+    /** Scheduled for [day], not skipped, and no photo yet. */
+    suspend fun isOutstanding(context: Context, project: Project, day: LocalDate): Boolean {
+        val app = context.applicationContext as DayOneApp
+        return StreakCalculator.isActive(day, project.activeDaysMask) &&
+            !app.settingsRepository.isSkipped(project.id, day.toEpochDay()) &&
+            app.repository.getEntryForDate(project.id, day) == null
+    }
 
-        setAlarm(context, triggerMillis, pendingIntent(context, project.id, kind))
+    private fun scheduleNextOccurrence(context: Context, project: Project, minuteOfDay: Int, kind: Int) {
+        val next = ReminderTimes.nextOccurrence(LocalDateTime.now(), minuteOfDay, project.activeDaysMask)
+        if (next == null) cancel(context, project.id, kind)
+        else setAlarm(context, next.toMillis(), pendingIntent(context, project.id, kind))
     }
 
     /** Arms the next repeat while today's photo is still outstanding. */
     fun scheduleNag(context: Context, project: Project) {
         if (!project.nagEnabled) return
-        val interval = project.nagIntervalMinutes.coerceAtLeast(5).toLong()
-        val next = LocalDateTime.now().plusMinutes(interval)
-        val cutoff = LocalDateTime.of(
-            LocalDate.now(),
-            LocalTime.of(project.nagUntilMinuteOfDay / 60, project.nagUntilMinuteOfDay % 60)
-        )
-        if (next.isAfter(cutoff)) return   // done pestering for today
-
-        val triggerMillis = next.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-        setAlarm(context, triggerMillis, pendingIntent(context, project.id, KIND_NAG))
+        val next = ReminderTimes.nextNag(
+            LocalDateTime.now(), project.nagIntervalMinutes, project.nagUntilMinuteOfDay
+        ) ?: return   // done pestering for today
+        setAlarm(context, next.toMillis(), pendingIntent(context, project.id, KIND_NAG))
     }
 
     fun snooze(context: Context, projectId: Long, minutes: Int) {
+        // The repeat that is already ticking would otherwise go off before the snooze ends.
+        cancel(context, projectId, KIND_NAG)
         val triggerMillis = System.currentTimeMillis() + minutes * 60_000L
-        setAlarm(context, triggerMillis, pendingIntent(context, projectId, KIND_SNOOZE))
+        setAlarm(context, triggerMillis, pendingIntent(context, projectId, KIND_SNOOZE, LocalDate.now()))
     }
 
     /** Photo captured (or day skipped): stop repeating today and line up the next day. */
-    fun markDoneToday(context: Context, projectId: Long) {
+    suspend fun markDoneToday(context: Context, projectId: Long) {
         cancel(context, projectId, KIND_NAG)
         cancel(context, projectId, KIND_SNOOZE)
         ReminderNotifier.cancel(context, projectId)
-        scheduleById(context, projectId)
+        context.repository.getProject(projectId)?.let { schedule(context, it) }
     }
 
     fun cancelAll(context: Context, projectId: Long) {
@@ -135,13 +146,24 @@ object ReminderScheduler {
     private fun alarmManager(context: Context) =
         context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
 
-    private fun pendingIntent(context: Context, projectId: Long, kind: Int): PendingIntent {
+    private fun LocalDateTime.toMillis(): Long =
+        atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+    private val Context.repository get() = (applicationContext as DayOneApp).repository
+
+    private fun pendingIntent(
+        context: Context,
+        projectId: Long,
+        kind: Int,
+        forDay: LocalDate? = null
+    ): PendingIntent {
         val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
             // A distinct action per project+kind keeps PendingIntents from colliding,
             // since extras alone are not part of PendingIntent identity.
             action = "com.dayone.app.REMINDER_${projectId}_$kind"
             putExtra(EXTRA_PROJECT_ID, projectId)
             putExtra(EXTRA_KIND, kind)
+            forDay?.let { putExtra(EXTRA_FOR_DAY, it.toEpochDay()) }
         }
         return PendingIntent.getBroadcast(
             context,

@@ -5,12 +5,14 @@ import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
 import com.dayone.app.data.db.PhotoEntry
 import com.dayone.app.data.db.Project
+import com.dayone.app.data.db.Weekdays
+import kotlinx.coroutines.CancellationException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.OutputStream
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
+import java.util.zip.Deflater
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -27,9 +29,10 @@ object BackupManager {
 
     private const val MANIFEST = "manifest.json"
     private const val PHOTO_DIR = "photos"
-    private const val FORMAT_VERSION = 2
+    private const val FORMAT_VERSION = 3
 
-    data class BackupResult(val file: File, val projects: Int, val photos: Int, val bytes: Long)
+    /** @property missing photos that are listed in the app but whose file couldn't be opened */
+    data class BackupResult(val projects: Int, val photos: Int, val missing: Int)
     data class RestoreResult(
         val projectsCreated: Int,
         val projectsMerged: Int,
@@ -38,12 +41,22 @@ object BackupManager {
         val error: String? = null
     )
 
+    data class ImportResult(
+        val added: Int,
+        /** Left alone because that day already has a photo. */
+        val dayTaken: Int = 0,
+        /** No date in the name or the photo itself, so there is no day to put it on. */
+        val undated: Int = 0,
+        val unreadable: Int = 0
+    )
+
     // ---------------------------------------------------------------- export
 
-    /** Writes the backup into [outFile] (usually the cache dir); publish it afterwards. */
+    /** Streams the whole app into [output] as a zip. Photo files are read one at a time. */
     suspend fun export(
         repo: PhotoRepository,
-        outFile: File,
+        settings: SettingsRepository,
+        output: OutputStream,
         onProgress: (Float) -> Unit = {}
     ): BackupResult {
         val projects = repo.getAllProjects()
@@ -53,12 +66,18 @@ object BackupManager {
         val root = JSONObject()
         root.put("formatVersion", FORMAT_VERSION)
         root.put("exportedAtMillis", System.currentTimeMillis())
+        root.put("settings", settings.exportJson())
 
         val projectsJson = JSONArray()
         var photoCount = 0
+        var missing = 0
+        var processed = 0
         val total = allEntries.size.coerceAtLeast(1)
 
-        ZipOutputStream(outFile.outputStream().buffered()).use { zip ->
+        ZipOutputStream(output.buffered()).use { zip ->
+            // JPEGs don't shrink; trying to squeeze them only makes the backup slow.
+            zip.setLevel(Deflater.BEST_SPEED)
+
             projects.forEach { project ->
                 val entries = entriesByProject[project.id].orEmpty()
                 val pj = projectToJson(project)
@@ -67,16 +86,24 @@ object BackupManager {
                 entries.forEach { entry ->
                     val source = File(entry.filePath)
                     val zipPath = "$PHOTO_DIR/${project.folderName}/${source.name}"
-                    if (source.exists()) {
+                    // One photo that won't open shouldn't cost the backup of all the others.
+                    val photo = runCatching { source.inputStream() }.getOrNull()
+                    if (photo != null) {
                         zip.putNextEntry(ZipEntry(zipPath))
-                        source.inputStream().use { it.copyTo(zip) }
+                        photo.use { it.copyTo(zip) }
                         zip.closeEntry()
+                        entriesJson.put(entryToJson(entry, zipPath))
+                        photoCount++
+                    } else {
+                        missing++
                     }
-                    entriesJson.put(entryToJson(entry, zipPath))
-                    photoCount++
-                    onProgress(photoCount.toFloat() / total)
+                    processed++
+                    onProgress(processed.toFloat() / total)
                 }
                 pj.put("entries", entriesJson)
+                pj.put("skippedDays", JSONArray(settings.skippedDays(project.id).sorted()))
+                settings.pinnedReferenceDay(project.id)?.let { pj.put("pinnedReferenceDay", it) }
+                pj.put("savesExactFrame", settings.savesExactFrame(project.id))
                 projectsJson.put(pj)
             }
             root.put("projects", projectsJson)
@@ -86,7 +113,7 @@ object BackupManager {
             zip.closeEntry()
         }
 
-        return BackupResult(outFile, projects.size, photoCount, outFile.length())
+        return BackupResult(projects.size, photoCount, missing)
     }
 
     // ---------------------------------------------------------------- import
@@ -95,10 +122,15 @@ object BackupManager {
      * Restores a backup zip. Projects are matched by folder name so restoring twice
      * merges instead of duplicating, and days that already have a photo are left alone
      * unless [overwriteExisting] is set.
+     *
+     * App-wide settings are only taken from the backup when there is nothing here yet: on a
+     * fresh install they are what you want back, on a phone in use they would overwrite
+     * choices made since.
      */
     suspend fun restore(
         context: Context,
         repo: PhotoRepository,
+        settings: SettingsRepository,
         zipUri: Uri,
         overwriteExisting: Boolean = false,
         onProgress: (Float) -> Unit = {}
@@ -106,56 +138,63 @@ object BackupManager {
         // Stage the zip locally first: a ZipInputStream over a content:// stream can only
         // be read once, and we need two passes (manifest, then photos).
         val staged = File(context.cacheDir, "restore_${System.currentTimeMillis()}.zip")
+        var created = 0
+        var merged = 0
+        var added = 0
+        var skipped = 0
         try {
             context.contentResolver.openInputStream(zipUri)?.use { input ->
                 staged.outputStream().use { out -> input.copyTo(out) }
             } ?: return RestoreResult(0, 0, 0, 0, "Could not open that file")
 
             val manifest = readManifest(staged)
-                ?: return RestoreResult(0, 0, 0, 0, "No DayOne manifest inside that zip")
-
-            var created = 0
-            var merged = 0
-            var added = 0
-            var skipped = 0
+                ?: return RestoreResult(0, 0, 0, 0, "That file isn't a DayOne backup")
 
             val existing = repo.getAllProjects()
-            val projectsJson = manifest.optJSONArray("projects") ?: JSONArray()
+            if (existing.isEmpty()) manifest.optJSONObject("settings")?.let { settings.importJson(it) }
 
-            // projectFolder -> target project
+            val projectsJson = manifest.optJSONArray("projects") ?: JSONArray()
+            val saved = (0 until projectsJson.length()).map { projectsJson.getJSONObject(it) }
+
+            // Folder names are unique, project names are not. Matching on the folder first,
+            // and letting each project be claimed only once, keeps two projects that share
+            // a name from being poured into one.
             val targets = HashMap<String, Project>()
-            for (i in 0 until projectsJson.length()) {
-                val pj = projectsJson.getJSONObject(i)
+            val unclaimed = existing.toMutableList()
+            saved.forEach { pj ->
                 val folder = pj.optString("folderName")
-                val name = pj.optString("name", folder)
-                val match = existing.firstOrNull { it.folderName == folder || it.name == name }
-                if (match != null) {
-                    targets[folder] = match
+                unclaimed.firstOrNull { it.folderName == folder }?.let {
+                    targets[folder] = it
+                    unclaimed.remove(it)
                     merged++
-                } else {
-                    val project = repo.createProject(
-                        name = name.ifBlank { "Restored" },
-                        birthDateMillis = pj.optLongOrNull("birthDateMillis"),
-                        reminderMinuteOfDay = pj.optInt("reminderMinuteOfDay", 480),
-                        colorArgb = pj.optInt("colorArgb", 0xFF00E5A0.toInt()),
-                        activeDaysMask = pj.optInt("activeDaysMask", 0b1111111),
-                        nagEnabled = pj.optBoolean("nagEnabled", true),
-                        nagIntervalMinutes = pj.optInt("nagIntervalMinutes", 45),
-                        nagUntilMinuteOfDay = pj.optInt("nagUntilMinuteOfDay", 1320),
-                        reminderEnabled = pj.optBoolean("reminderEnabled", true)
-                    )
-                    targets[folder] = project
-                    created++
                 }
+            }
+            saved.forEach { pj ->
+                val folder = pj.optString("folderName")
+                if (folder in targets) return@forEach
+                val name = pj.optString("name", folder)
+                val sameName = unclaimed.firstOrNull { it.name == name }
+                if (sameName != null) {
+                    unclaimed.remove(sameName)
+                    merged++
+                }
+                val project = sameName ?: repo.createRestoredProject(projectFromJson(pj)).also { new ->
+                    created++
+                    pj.optLongOrNull("pinnedReferenceDay")?.let { settings.setPinnedReferenceDay(new.id, it) }
+                    if (pj.optBoolean("savesExactFrame", false)) settings.setSavesExactFrame(new.id, true)
+                }
+                targets[folder] = project
             }
 
             // Second pass: stream photos out of the zip into the right project folders.
             val wanted = HashMap<String, Pair<Project, JSONObject>>()
-            for (i in 0 until projectsJson.length()) {
-                val pj = projectsJson.getJSONObject(i)
-                val folder = pj.optString("folderName")
-                val project = targets[folder] ?: continue
-                val entries = pj.optJSONArray("entries") ?: continue
+            saved.forEach { pj ->
+                val project = targets[pj.optString("folderName")] ?: return@forEach
+                val skippedDays = pj.optJSONArray("skippedDays")
+                if (skippedDays != null) {
+                    settings.setSkipped(project.id, (0 until skippedDays.length()).map { skippedDays.getLong(it) }, true)
+                }
+                val entries = pj.optJSONArray("entries") ?: return@forEach
                 for (e in 0 until entries.length()) {
                     val ej = entries.getJSONObject(e)
                     wanted[ej.optString("zipPath")] = project to ej
@@ -171,18 +210,25 @@ object BackupManager {
                     val target = wanted[zipEntry.name]
                     if (target != null && !zipEntry.isDirectory) {
                         val (project, ej) = target
-                        val epochDay = ej.optLong("dateEpochDay", Long.MIN_VALUE)
-                        if (epochDay != Long.MIN_VALUE) {
+                        val epochDay = ej.optLongOrNull("dateEpochDay")
+                        if (epochDay != null) {
                             val date = LocalDate.ofEpochDay(epochDay)
                             val already = repo.getEntryForDate(project.id, date)
                             if (already != null && !overwriteExisting) {
                                 skipped++
                             } else {
                                 val dest = repo.fileForDay(project, date)
-                                dest.parentFile?.mkdirs()
-                                dest.outputStream().use { out -> zin.copyTo(out) }
-                                val saved = repo.saveEntry(project, date, dest, null, ej.optStringOrNull("note"))
-                                if (ej.optBoolean("favorite", false)) repo.setFavorite(saved, true)
+                                repo.writePhoto(dest) { out -> zin.copyTo(out) }
+                                repo.saveEntry(
+                                    project = project,
+                                    date = date,
+                                    file = dest,
+                                    face = null,
+                                    note = ej.optStringOrNull("note"),
+                                    favorite = ej.optBoolean("favorite", false),
+                                    capturedAtMillis = ej.optLongOrNull("capturedAtMillis")
+                                        ?: System.currentTimeMillis()
+                                )
                                 added++
                             }
                         }
@@ -195,8 +241,14 @@ object BackupManager {
             }
 
             return RestoreResult(created, merged, added, skipped)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (t: Throwable) {
-            return RestoreResult(0, 0, 0, 0, t.message ?: "Restore failed")
+            val reason = t.message ?: t::class.java.simpleName
+            return RestoreResult(
+                created, merged, added, skipped,
+                error = if (added > 0) "Stopped after $added photo(s): $reason" else "Restore failed: $reason"
+            )
         } finally {
             staged.delete()
         }
@@ -217,72 +269,44 @@ object BackupManager {
         // were invisible outside the app even with "save a copy to Gallery" turned on.
         copyToGallery: Boolean = false,
         onProgress: (Float) -> Unit = {}
-    ): RestoreResult {
-        var added = 0
-        var skipped = 0
+    ): ImportResult {
+        var result = ImportResult(added = 0)
         uris.forEachIndexed { index, uri ->
             val date = dateForImage(context, uri)
-            if (date == null) {
-                skipped++
-            } else {
-                val already = repo.getEntryForDate(project.id, date)
-                if (already != null && !overwriteExisting) {
-                    skipped++
-                } else {
-                    val file = repo.copyFileToProject(project, uri, context, date)
-                    if (file != null) {
-                        repo.saveEntry(project, date, file, null)
-                        if (copyToGallery) {
-                            runCatching {
-                                MediaStoreSaver.saveImage(
-                                    context = context,
-                                    source = file,
-                                    displayName = file.name,
-                                    subFolder = GalleryMigrator.folderFor(project)
-                                )
-                            }
-                        }
-                        added++
-                    } else {
-                        skipped++
-                    }
-                }
+            result = when {
+                date == null -> result.copy(undated = result.undated + 1)
+                !overwriteExisting && repo.getEntryForDate(project.id, date) != null ->
+                    result.copy(dayTaken = result.dayTaken + 1)
+                importForDay(context, repo, project, uri, date, copyToGallery) ->
+                    result.copy(added = result.added + 1)
+                else -> result.copy(unreadable = result.unreadable + 1)
             }
             onProgress((index + 1).toFloat() / uris.size.coerceAtLeast(1))
         }
-        return RestoreResult(0, 1, added, skipped)
+        return result
+    }
+
+    /** Puts one picked image on one specific day, whatever date the image itself claims. */
+    suspend fun importForDay(
+        context: Context,
+        repo: PhotoRepository,
+        project: Project,
+        uri: Uri,
+        date: LocalDate,
+        copyToGallery: Boolean
+    ): Boolean {
+        val file = repo.copyFileToProject(project, uri, context, date) ?: return false
+        val entry = repo.saveEntry(project, date, file, null)
+        if (copyToGallery) runCatching { GalleryMigrator.copyToGallery(context, project, entry) }
+        return true
     }
 
     /** Best-effort date for an imported image. */
-    fun dateForImage(context: Context, uri: Uri): LocalDate? {
-        val name = displayName(context, uri)
-        if (name != null) {
-            // DayOne's own naming: 19876_2024-06-01.jpg
-            Regex("""(\d{4}-\d{2}-\d{2})""").find(name)?.let { match ->
-                runCatching { return LocalDate.parse(match.groupValues[1]) }
-            }
-            // Camera naming: IMG_20240601_083000.jpg
-            Regex("""(20\d{2})(\d{2})(\d{2})""").find(name)?.let { match ->
-                runCatching {
-                    return LocalDate.of(
-                        match.groupValues[1].toInt(),
-                        match.groupValues[2].toInt(),
-                        match.groupValues[3].toInt()
-                    )
-                }
-            }
-        }
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val exif = ExifInterface(input)
-                val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-                    ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
-                raw?.let {
-                    LocalDateTime.parse(it, DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss")).toLocalDate()
-                }
-            }
-        }.getOrNull()
-    }
+    fun dateForImage(context: Context, uri: Uri): LocalDate? =
+        displayName(context, uri)?.let { PhotoDates.fromFileName(it) }
+            ?: runCatching {
+                context.contentResolver.openInputStream(uri)?.use { PhotoDates.fromExif(ExifInterface(it)) }
+            }.getOrNull()?.takeUnless { it.isAfter(LocalDate.now()) }
 
     private fun displayName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
@@ -324,6 +348,35 @@ object BackupManager {
         put("autoCropFace", p.autoCropFace)
         put("headFraction", p.headFraction.toDouble())
     }
+
+    /** Anything missing - older backups lack some of these - falls back to the normal default. */
+    private fun projectFromJson(pj: JSONObject): Project {
+        val folder = pj.optString("folderName")
+        val defaults = Project(name = "", folderName = "", startDateMillis = System.currentTimeMillis())
+        return Project(
+            name = pj.optString("name", folder).ifBlank { "Restored" },
+            folderName = folder,
+            startDateMillis = pj.optLongOrNull("startDateMillis") ?: defaults.startDateMillis,
+            birthDateMillis = pj.optLongOrNull("birthDateMillis"),
+            reminderMinuteOfDay = pj.minuteOfDay("reminderMinuteOfDay") ?: defaults.reminderMinuteOfDay,
+            reminderEnabled = pj.optBoolean("reminderEnabled", defaults.reminderEnabled),
+            colorArgb = pj.optInt("colorArgb", defaults.colorArgb),
+            createdAtMillis = pj.optLongOrNull("createdAtMillis") ?: defaults.createdAtMillis,
+            activeDaysMask = pj.optInt("activeDaysMask", Weekdays.ALL).and(Weekdays.ALL)
+                .takeIf { it != 0 } ?: Weekdays.ALL,
+            nagEnabled = pj.optBoolean("nagEnabled", defaults.nagEnabled),
+            nagIntervalMinutes = pj.optInt("nagIntervalMinutes", defaults.nagIntervalMinutes),
+            nagUntilMinuteOfDay = pj.minuteOfDay("nagUntilMinuteOfDay") ?: defaults.nagUntilMinuteOfDay,
+            secondReminderMinuteOfDay = pj.minuteOfDay("secondReminderMinuteOfDay"),
+            archived = pj.optBoolean("archived", defaults.archived),
+            autoCropFace = pj.optBoolean("autoCropFace", defaults.autoCropFace),
+            headFraction = pj.optDouble("headFraction", defaults.headFraction.toDouble())
+                .toFloat().coerceIn(0.15f, 0.9f)
+        )
+    }
+
+    private fun JSONObject.minuteOfDay(key: String): Int? =
+        if (has(key) && !isNull(key)) optInt(key, -1).takeIf { it in 0 until 24 * 60 } else null
 
     private fun entryToJson(e: PhotoEntry, zipPath: String) = JSONObject().apply {
         put("dateEpochDay", e.dateEpochDay)

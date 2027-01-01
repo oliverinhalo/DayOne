@@ -9,6 +9,7 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.dayone.app.BuildConfig
 import com.dayone.app.DayOneApp
 import com.dayone.app.MainActivity
 import com.dayone.app.R
@@ -65,10 +66,41 @@ object ReminderNotifier {
         }
     }
 
-    fun canPostNotifications(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+    /** An update closes the app while it goes in, so this is the way back in afterwards. */
+    fun notifyUpdated(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+
+        val open = PendingIntent.getActivity(
+            context, 0,
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, DayOneApp.UPDATES_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("DayOne was updated to ${BuildConfig.VERSION_NAME}")
+            .setContentText("Your photos and settings are as you left them. Tap to open.")
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .build()
+        // Tagged, so it can never share an id with a project's reminder.
+        runCatching { NotificationManagerCompat.from(context).notify("update", 0, notification) }
+    }
+
+    /**
+     * Whether a reminder would actually appear. Covers the Android 13 permission, the app's
+     * notifications being switched off, and the reminder channel itself being blocked.
+     */
+    fun canPostNotifications(context: Context): Boolean {
+        val manager = NotificationManagerCompat.from(context)
+        if (!manager.areNotificationsEnabled()) return false
+        val channel = manager.getNotificationChannel(DayOneApp.CHANNEL_ID) ?: return true
+        return channel.importance != NotificationManagerCompat.IMPORTANCE_NONE
+    }
 
     fun cancel(context: Context, projectId: Long) {
         runCatching { NotificationManagerCompat.from(context).cancel(projectId.toInt()) }

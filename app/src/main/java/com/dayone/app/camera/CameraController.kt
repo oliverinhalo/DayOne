@@ -25,6 +25,8 @@ class CameraController(private val context: Context) {
     private var imageCapture: ImageCapture? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
+    private var preview: Preview? = null
+    private var released = false
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private val _useFrontCamera = MutableStateFlow(true)
@@ -39,8 +41,10 @@ class CameraController(private val context: Context) {
     private val _hasTorch = MutableStateFlow(false)
     val hasTorch: StateFlow<Boolean> = _hasTorch
 
-    private val _maxZoom = MutableStateFlow(1f)
-    val maxZoom: StateFlow<Float> = _maxZoom
+    private val _canSwitch = MutableStateFlow(false)
+
+    /** False on phones and tablets with only one camera, where there is nothing to flip to. */
+    val canSwitch: StateFlow<Boolean> = _canSwitch
 
     fun bind(
         lifecycleOwner: LifecycleOwner,
@@ -49,9 +53,10 @@ class CameraController(private val context: Context) {
         onReady: () -> Unit = {},
         onError: (Throwable) -> Unit = {}
     ) {
-        _useFrontCamera.value = front
         val providerFuture = ProcessCameraProvider.getInstance(context)
         providerFuture.addListener({
+            // The screen may have been closed while the camera service was starting up.
+            if (released) return@addListener
             try {
                 val provider = providerFuture.get()
                 cameraProvider = provider
@@ -59,6 +64,7 @@ class CameraController(private val context: Context) {
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
+                this.preview = preview
                 val capture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .build()
@@ -77,7 +83,10 @@ class CameraController(private val context: Context) {
 
                 _hasTorch.value = bound.cameraInfo.hasFlashUnit()
                 _torchOn.value = false
-                _maxZoom.value = bound.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
+                // The lens actually in use, which isn't the one asked for if it doesn't exist.
+                _useFrontCamera.value = selector == CameraSelector.DEFAULT_FRONT_CAMERA
+                _canSwitch.value = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA) &&
+                    provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
                 _zoomRatio.value = bound.cameraInfo.zoomState.value?.zoomRatio ?: 1f
 
                 onReady()
@@ -89,7 +98,7 @@ class CameraController(private val context: Context) {
 
     fun toggleCamera(lifecycleOwner: LifecycleOwner, previewView: PreviewView, onSwitched: (Boolean) -> Unit = {}) {
         val next = !_useFrontCamera.value
-        bind(lifecycleOwner, previewView, front = next) { onSwitched(next) }
+        bind(lifecycleOwner, previewView, front = next, onReady = { onSwitched(_useFrontCamera.value) })
     }
 
     /** Pinch-to-zoom; [ratio] is clamped to what the current lens supports. */
@@ -120,12 +129,17 @@ class CameraController(private val context: Context) {
     }
 
     /**
+     * Results arrive on a background thread.
+     *
      * @param mirror whether the saved JPEG should be flipped horizontally. Selfies look
      *   natural mirrored (that's what you saw in the viewfinder) but text reads backwards,
      *   so it is a user setting rather than a hard-coded choice.
      */
-    fun capture(outFile: File, mirror: Boolean, onResult: (Boolean, Throwable?) -> Unit) {
+    fun capture(outFile: File, mirror: Boolean, displayRotation: Int?, onResult: (Boolean, Throwable?) -> Unit) {
         val capture = imageCapture ?: return onResult(false, IllegalStateException("Camera not ready"))
+        // The screen can have been turned since the camera was opened, and the photo would
+        // otherwise be saved the way up it was then.
+        if (displayRotation != null) capture.targetRotation = displayRotation
         val metadata = ImageCapture.Metadata().apply { isReversedHorizontal = mirror }
         val options = ImageCapture.OutputFileOptions.Builder(outFile)
             .setMetadata(metadata)
@@ -137,8 +151,13 @@ class CameraController(private val context: Context) {
     }
 
     fun shutdown() {
-        runCatching { cameraProvider?.unbindAll() }
+        released = true
+        // Only what this screen bound. The provider is shared by the whole process, and a
+        // second capture screen may already be running by the time this one goes away.
+        val mine = listOfNotNull(preview, imageCapture).toTypedArray()
+        runCatching { cameraProvider?.unbind(*mine) }
         camera = null
+        preview = null
         imageCapture = null
         cameraExecutor.shutdown()
     }

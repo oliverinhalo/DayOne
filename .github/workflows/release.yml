@@ -41,7 +41,7 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest
 
       - name: Build signed release APK and Play bundle
-        run: ./gradlew :app:assembleRelease :app:bundleRelease
+        run: ./gradlew :app:assembleRelease :app:bundlePlay
 
       - name: Work out the tag and name the APK after it
         id: naming
@@ -57,7 +57,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           cp app/build/outputs/apk/release/app-release.apk "DayOne-$TAG.apk"
-          cp app/build/outputs/bundle/release/app-release.aab "DayOne-$TAG.aab"
+          cp app/build/outputs/bundle/play/app-play.aab "DayOne-$TAG.aab"
           ls -lh "DayOne-$TAG.apk" "DayOne-$TAG.aab"
 
       - name: Publish the release

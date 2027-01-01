@@ -2,4 +2,6 @@
     <string name="app_name">DayOne</string>
     <string name="notif_channel_daily">Daily photo reminder</string>
     <string name="notif_channel_daily_desc">Reminds you at your chosen time to take the day\'s photo, and repeats until you do.</string>
+    <string name="notif_channel_updates">App updates</string>
+    <string name="notif_channel_updates_desc">Says when DayOne has updated itself to a new version.</string>
 </resources>

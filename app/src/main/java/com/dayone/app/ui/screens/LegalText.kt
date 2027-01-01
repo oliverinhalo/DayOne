@@ -1,25 +1,45 @@
 package com.dayone.app.ui.screens
 
+import com.dayone.app.BuildConfig
+
 /**
  * Terms and privacy policy, held in the app rather than fetched.
  *
- * DayOne has no `INTERNET` permission, so a policy hosted on a web page would be
- * unreachable from inside the app. Keeping the text here means it is always readable
- * offline; [TERMS_VERSION] is bumped whenever the wording changes materially, which
+ * DayOne's network access reaches nothing but its own updates, so a policy hosted on a web
+ * page would be unreachable from inside the app. Keeping the text here means it is always
+ * readable offline; [TERMS_VERSION] is bumped whenever the wording changes materially, which
  * re-prompts anyone who accepted an older version.
  */
 object Legal {
 
-    const val TERMS_VERSION = 1
+    const val TERMS_VERSION = 2
 
-    const val SUMMARY = "DayOne runs entirely on this phone. Your photos never leave it: " +
-        "there are no accounts, no servers, no analytics, and the app has no permission " +
-        "to use the internet at all."
+    /** The Google Play build has no updater and no internet permission, so it can say more. */
+    val SUMMARY = "DayOne runs entirely on this phone. Your photos never leave it: " +
+        "there are no accounts, no servers and no analytics. " +
+        if (BuildConfig.SELF_UPDATE) {
+            "The internet is used for one thing only, getting new versions of the app from " +
+                "GitHub, and you can turn that off."
+        } else {
+            "The app has no permission to use the internet at all."
+        }
+
+    /** Shown to anyone who accepted version 1. */
+    val WHATS_CHANGED = if (BuildConfig.SELF_UPDATE) {
+        "DayOne can now update itself, so it has permission to use the internet for the first " +
+            "time. It uses it only to look for new versions on GitHub and download them. Your " +
+            "photos, notes and everything else still never leave this phone. You can turn " +
+            "updates off in Settings, under About."
+    } else {
+        "The policy now also covers the version of DayOne from GitHub, which updates itself. " +
+            "Nothing changes in this one, from Google Play: it still has no permission to use " +
+            "the internet."
+    }
 
     val TERMS = """
         Terms of Use
 
-        Last updated: September 2026
+        Last updated: January 2027
 
         1. What DayOne is
         DayOne is an offline camera and journal app for taking one photo a day and turning
@@ -27,7 +47,7 @@ object Legal {
 
         2. Your content is yours
         Every photo, note and video you make with DayOne belongs to you. The app claims no
-        rights over any of it. Because the app is entirely offline, the developer has no
+        rights over any of it. Because all of it stays on your device, the developer has no
         copy of and no access to anything you create.
 
         3. Your responsibilities
@@ -59,11 +79,12 @@ object Legal {
     val PRIVACY = """
         Privacy Policy
 
-        Last updated: September 2026
+        Last updated: January 2027
 
-        Short version: DayOne collects nothing, sends nothing, and cannot reach the
-        internet. There is no account to create and no data to delete from a server,
-        because there is no server.
+        Short version: DayOne collects nothing and sends nothing about you. Your photos,
+        notes and settings stay on your device. The only thing the app uses the internet for
+        is fetching its own updates from GitHub, which you can turn off. There is no account
+        to create and no data to delete from a server, because there is no server.
 
         What the app stores, and where
         - Photos you take are written to this app's private folder on your device.
@@ -73,11 +94,21 @@ object Legal {
           you create are written to the folders you would expect (Movies, Pictures,
           Documents) on this device.
 
-        What the app sends: nothing
-        DayOne does not request the INTERNET permission. Android therefore prevents it
-        from opening any network connection, whatever its code or any bundled library
-        tries to do. There is no analytics, no crash reporting, no advertising and no
-        tracking of any kind.
+        Updates, the only use of the internet
+        When you open the app, at most twice a day, it asks GitHub for the latest version of
+        DayOne, and downloads it if it is newer. Like any web request, this lets GitHub see
+        your IP address. Nothing else goes with it: no photos, no notes, no identifier, and
+        nothing about your phone or how you use the app. GitHub's own privacy statement covers
+        what it does with such requests. Turn off "Update automatically" in Settings, About,
+        and the app contacts GitHub only when you tap "Check for updates".
+
+        The copy of DayOne from Google Play is updated by Google Play instead. It does not
+        request the INTERNET permission, so it cannot open any network connection at all.
+
+        What the app sends besides that: nothing
+        The app is set up to refuse secure connections to any address other than GitHub's, and
+        all unencrypted ones, whatever a bundled library tries to do. There is no analytics, no
+        crash reporting, no advertising and no tracking of any kind.
 
         Face detection
         To keep your face in the same place from day to day, photos are analysed on-device
@@ -90,6 +121,10 @@ object Legal {
         - Notifications: to remind you to take the day's photo.
         - Alarms and reminders: to schedule those reminders at the time you choose.
         - Run at startup: to restore your reminders after the phone reboots.
+        - Internet and network state: to look for and download updates, and to wait for Wi-Fi
+          before doing so. Not in the Google Play copy.
+        - Install apps: to install those updates, once you have allowed it. Not in the Google
+          Play copy.
         - Storage (Android 9 and older only): to save exported videos and gallery copies
           to shared folders. Newer versions of Android need no storage permission for this.
 

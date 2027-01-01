@@ -2,16 +2,17 @@ package com.dayone.app.camera
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
-import androidx.exifinterface.media.ExifInterface
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -40,46 +41,91 @@ object FaceCropper {
      * @param headFraction how much of the output height the head should occupy (0..1),
      *   matching the on-screen guide oval
      * @param autoCrop when false the frame is only squared off and scaled, never re-centred
+     * @param squareWithoutFace the crop used when there is no face to centre on, given the
+     *   upright image's width and height
      */
     fun processAndSave(
         srcFile: File,
         outFile: File,
         outputSize: Int = 1440,
         headFraction: Float = 0.42f,
-        autoCrop: Boolean = true
+        autoCrop: Boolean = true,
+        squareWithoutFace: (Int, Int) -> FrameGeometry.PixelBox = FrameGeometry::legacySquare
     ): Result {
-        val decoded = decodeSampledBitmap(srcFile, 2560)
-        val rotated = applyExifTransform(decoded, srcFile)
-
-        val faceRect = if (autoCrop) detectFaceSync(rotated) else null
-
-        val cropRect: Rect = if (faceRect != null) {
-            computeCenteredCropAroundFace(rotated.width, rotated.height, faceRect, headFraction)
-        } else {
-            // No face found (or auto-crop off) - fall back to a centered square crop so
-            // overlay alignment still roughly works.
-            centeredSquareFallback(rotated.width, rotated.height)
+        // A head-sized crop out of a shrunken image has to be blown back up, which is where
+        // the softness in 2.3's photos came from. Start at the resolution a typical sensor
+        // delivers and step down only on phones without the memory for it.
+        var lastError: OutOfMemoryError? = null
+        for (maxDimension in intArrayOf(4096, 2560, 1600)) {
+            try {
+                return process(srcFile, outFile, outputSize, headFraction, autoCrop, squareWithoutFace, maxDimension)
+            } catch (e: OutOfMemoryError) {
+                lastError = e
+            }
         }
+        throw IllegalStateException("Not enough free memory to process the photo", lastError)
+    }
 
-        val left = cropRect.left.coerceIn(0, max(0, rotated.width - 1))
-        val top = cropRect.top.coerceIn(0, max(0, rotated.height - 1))
-        val width = cropRect.width().coerceIn(1, rotated.width - left)
-        val height = cropRect.height().coerceIn(1, rotated.height - top)
+    private fun process(
+        srcFile: File,
+        outFile: File,
+        outputSize: Int,
+        headFraction: Float,
+        autoCrop: Boolean,
+        squareWithoutFace: (Int, Int) -> FrameGeometry.PixelBox,
+        maxDimension: Int
+    ): Result {
+        val upright = PhotoDecoder.upright(decodeSampledBitmap(srcFile, maxDimension), srcFile)
+        try {
+            val faceRect = if (autoCrop) detectFace(upright) else null
 
-        val cropped = Bitmap.createBitmap(rotated, left, top, width, height)
-        val finalBmp = Bitmap.createScaledBitmap(cropped, outputSize, outputSize, true)
+            val box = if (faceRect != null) {
+                centredOnFace(upright.width, upright.height, faceRect, headFraction)
+            } else {
+                squareWithoutFace(upright.width, upright.height)
+            }
 
-        outFile.parentFile?.mkdirs()
-        FileOutputStream(outFile).use { fos ->
-            finalBmp.compress(Bitmap.CompressFormat.JPEG, 94, fos)
+            val finalBmp = Bitmap.createBitmap(outputSize, outputSize, Bitmap.Config.ARGB_8888)
+            try {
+                Canvas(finalBmp).drawBitmap(
+                    upright,
+                    Rect(box.left, box.top, box.left + box.side, box.top + box.side),
+                    Rect(0, 0, outputSize, outputSize),
+                    Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                )
+                outFile.parentFile?.mkdirs()
+                FileOutputStream(outFile).use { fos ->
+                    // compress() reports a full disk by returning false, not by throwing.
+                    if (!finalBmp.compress(Bitmap.CompressFormat.JPEG, 94, fos)) {
+                        throw IOException("Could not write the photo - is the phone's storage full?")
+                    }
+                }
+            } finally {
+                finalBmp.recycle()
+            }
+            return Result(faceRect, faceRect != null)
+        } finally {
+            upright.recycle()
         }
+    }
 
-        if (cropped !== finalBmp) cropped.recycle()
-        finalBmp.recycle()
-        if (rotated !== decoded) decoded.recycle()
-        rotated.recycle()
-
-        return Result(faceRect, faceRect != null)
+    /**
+     * Detection runs on a reduced copy: the detector gains nothing from twelve megapixels
+     * and takes several times as long over them. The result is in [bitmap]'s coordinates.
+     */
+    private fun detectFace(bitmap: Bitmap): RectF? {
+        val scale = min(1f, DETECTION_SIZE / max(bitmap.width, bitmap.height))
+        if (scale == 1f) return detectFaceSync(bitmap)
+        val small = Bitmap.createScaledBitmap(
+            bitmap, (bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt(), true
+        )
+        return try {
+            detectFaceSync(small)?.let {
+                RectF(it.left / scale, it.top / scale, it.right / scale, it.bottom / scale)
+            }
+        } finally {
+            small.recycle()
+        }
     }
 
     private fun detectFaceSync(bitmap: Bitmap): RectF? {
@@ -93,32 +139,22 @@ object FaceCropper {
         }
     }
 
-    private fun computeCenteredCropAroundFace(
+    private fun centredOnFace(
         imgW: Int, imgH: Int, face: RectF, headFraction: Float
-    ): Rect {
+    ): FrameGeometry.PixelBox {
         // Desired crop height so that the face height occupies `headFraction` of it
         val faceH = face.height()
         val fraction = headFraction.coerceIn(0.15f, 0.9f)
-        val desiredCropSize = (faceH / fraction).roundToInt().coerceAtLeast(1)
-        val cropSize = min(desiredCropSize, min(imgW, imgH))
+        val side = (faceH / fraction).roundToInt().coerceIn(1, min(imgW, imgH))
 
-        val faceCenterX = face.centerX()
         // Bias slightly above face center so hair/shoulders fit nicely (passport style)
-        val faceCenterY = face.centerY() - faceH * 0.08f
+        val centerY = face.centerY() - faceH * FrameGeometry.FACE_DROP
 
-        var left = (faceCenterX - cropSize / 2f).roundToInt()
-        var top = (faceCenterY - cropSize / 2f).roundToInt()
-        left = left.coerceIn(0, max(0, imgW - cropSize))
-        top = top.coerceIn(0, max(0, imgH - cropSize))
-
-        return Rect(left, top, left + cropSize, top + cropSize)
-    }
-
-    private fun centeredSquareFallback(imgW: Int, imgH: Int): Rect {
-        val size = min(imgW, imgH)
-        val left = (imgW - size) / 2
-        val top = (imgH - size) / 3 // bias up a bit, most selfies have headroom above
-        return Rect(left, top, left + size, top + size)
+        return FrameGeometry.PixelBox(
+            left = (face.centerX() - side / 2f).roundToInt().coerceIn(0, imgW - side),
+            top = (centerY - side / 2f).roundToInt().coerceIn(0, imgH - side),
+            side = side
+        )
     }
 
     private fun decodeSampledBitmap(file: File, maxDim: Int): Bitmap {
@@ -136,27 +172,6 @@ object FaceCropper {
             ?: throw IllegalStateException("Could not decode ${file.name}")
     }
 
-    /**
-     * Applies the full EXIF orientation, including the mirrored variants CameraX writes
-     * for a front-camera shot when horizontal reversal is requested.
-     */
-    private fun applyExifTransform(bitmap: Bitmap, file: File): Bitmap {
-        val orientation = runCatching {
-            ExifInterface(file.absolutePath)
-                .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-        val matrix = Matrix()
-        when (orientation) {
-            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
-            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
-            ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.postRotate(90f); matrix.postScale(-1f, 1f) }
-            ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.postRotate(270f); matrix.postScale(-1f, 1f) }
-            else -> return bitmap
-        }
-        return Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-    }
+    /** Longest side handed to the face detector; about what 2.3 used for a 12 MP photo. */
+    private const val DETECTION_SIZE = 2000f
 }

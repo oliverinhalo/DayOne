@@ -2,19 +2,12 @@ package com.dayone.app.ui.screens
 
 import android.app.Application
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,14 +15,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.Backup
-import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.BatterySaver
+import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Folder
@@ -46,6 +38,7 @@ import androidx.compose.material.icons.filled.Policy
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.RestorePage
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -63,11 +56,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -78,14 +70,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.dayone.app.BuildConfig
 import com.dayone.app.DayOneApp
 import com.dayone.app.data.AppSettings
-import com.dayone.app.data.BackupManager
-import com.dayone.app.data.GalleryMigrator
 import com.dayone.app.data.GhostMode
 import com.dayone.app.data.GhostReference
 import com.dayone.app.data.GridMode
-import com.dayone.app.data.MediaStoreSaver
+import com.dayone.app.data.JobState
 import com.dayone.app.data.ThemeMode
 import com.dayone.app.data.db.Weekdays
+import com.dayone.app.ui.components.AccentPicker
 import com.dayone.app.ui.components.ChoiceRow
 import com.dayone.app.ui.components.ConfirmDialog
 import com.dayone.app.ui.components.SectionHeader
@@ -95,23 +86,21 @@ import com.dayone.app.ui.components.SliderRow
 import com.dayone.app.ui.components.SwitchRow
 import com.dayone.app.ui.components.TimePickerDialog
 import com.dayone.app.ui.components.WeekdayPicker
+import com.dayone.app.ui.components.act
+import com.dayone.app.ui.components.describe
+import com.dayone.app.ui.components.openAppSettings
+import com.dayone.app.ui.components.openNotificationSettings
+import com.dayone.app.ui.components.rememberSharedStorageAction
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-
-private val accentPalette = listOf(
-    0xFF00E5A0.toInt(), 0xFF4FC3F7.toInt(), 0xFFFFB74D.toInt(),
-    0xFFF06292.toInt(), 0xFFBA68C8.toInt(), 0xFFFFD54F.toInt(),
-    0xFF81C784.toInt(), 0xFFFF8A65.toInt()
-)
 
 /**
  * The settings sections, in the order they appear on the index.
@@ -200,7 +189,7 @@ fun SettingsScreen(
                 )
                 IndexRow(
                     SettingsSection.BACKUP, Icons.Default.Backup,
-                    summary = "Export everything to one file, or restore it", onOpenSection
+                    summary = lastBackupLabel(settings.lastBackupMillis), onOpenSection
                 )
             }
 
@@ -267,6 +256,11 @@ private fun offsetSummary(dx: Float, dy: Float): String {
 private fun remindersSummary(s: AppSettings): String =
     "New projects: ${formatMinuteOfDay(s.defaultReminderMinuteOfDay)}  •  ${Weekdays.label(s.defaultActiveDaysMask)}"
 
+private fun lastBackupLabel(millis: Long): String =
+    if (millis == 0L) "No backup made yet"
+    else "Last backup " + Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault())
+        .format(DateTimeFormatter.ofPattern("d MMMM yyyy, HH:mm"))
+
 private fun videoSummary(s: AppSettings): String =
     "${s.videoResolution}p  •  ${s.videoFps}fps  •  ${s.videoMillisPerPhoto}ms per photo"
 
@@ -285,17 +279,24 @@ fun SettingsSectionScreen(
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val busy by viewModel.busy.collectAsStateWithLifecycle()
+    val backup by viewModel.jobs.backup.collectAsStateWithLifecycle()
+    val restore by viewModel.jobs.restore.collectAsStateWithLifecycle()
     val storageLabel by viewModel.storageLabel.collectAsStateWithLifecycle()
-    val migration by viewModel.migration.collectAsStateWithLifecycle()
+    val galleryCopy by viewModel.jobs.galleryAll.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val scope = rememberCoroutineScope()
+    val withSharedStorage = rememberSharedStorageAction(
+        onDenied = { scope.launch { snackbarHostState.showSnackbar("DayOne needs the storage permission to do that") } }
+    )
+
     var showDefaultTimePicker by remember { mutableStateOf(false) }
-    var showRestoreWarning by remember { mutableStateOf<Uri?>(null) }
-    var showMigrateConfirm by remember { mutableStateOf(false) }
+    var showDefaultUntilPicker by remember { mutableStateOf(false) }
+    var showRestoreWarning by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var showCopyConfirm by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
-        viewModel.messages.collect { message -> snackbarHostState.showSnackbar(message) }
+        viewModel.jobs.messages.collect { message -> snackbarHostState.showSnackbar(message) }
     }
 
     val restoreLauncher = rememberLauncherForActivityResult(
@@ -332,24 +333,29 @@ fun SettingsSectionScreen(
                     settings = settings,
                     viewModel = viewModel,
                     context = context,
-                    onPickTime = { showDefaultTimePicker = true }
+                    onPickTime = { showDefaultTimePicker = true },
+                    onPickUntil = { showDefaultUntilPicker = true }
                 )
-                SettingsSection.VIDEO -> VideoSection(settings, viewModel)
+                SettingsSection.VIDEO -> VideoSection(settings, viewModel, withSharedStorage)
                 SettingsSection.PHOTOS -> PhotosSection(
                     settings = settings,
                     viewModel = viewModel,
                     context = context,
                     storageLabel = storageLabel,
-                    migration = migration,
-                    onMigrate = { showMigrateConfirm = true }
+                    galleryCopy = galleryCopy,
+                    withSharedStorage = withSharedStorage,
+                    onCopyAll = { showCopyConfirm = true }
                 )
                 SettingsSection.BACKUP -> BackupSection(
-                    busy = busy,
-                    onExport = { viewModel.exportBackup(context) },
+                    backup = backup,
+                    restore = restore,
+                    lastBackup = lastBackupLabel(settings.lastBackupMillis),
+                    onExport = { withSharedStorage { viewModel.jobs.startBackup() } },
                     onRestore = { restoreLauncher.launch("*/*") }
                 )
                 SettingsSection.ABOUT -> AboutSection(
-                    context = context,
+                    settings = settings,
+                    viewModel = viewModel,
                     onReplayIntro = onReplayIntro,
                     onOpenPrivacy = onOpenPrivacy,
                     onOpenTerms = onOpenTerms,
@@ -373,26 +379,38 @@ fun SettingsSectionScreen(
         )
     }
 
+    if (showDefaultUntilPicker) {
+        TimePickerDialog(
+            title = "Stop asking at",
+            initialMinuteOfDay = settings.defaultNagUntilMinuteOfDay,
+            onDismiss = { showDefaultUntilPicker = false },
+            onConfirm = { minute ->
+                viewModel.update { it.copy(defaultNagUntilMinuteOfDay = minute) }
+                showDefaultUntilPicker = false
+            }
+        )
+    }
+
     showRestoreWarning?.let { uri ->
         ConfirmDialog(
             title = "Restore this backup?",
             message = "Projects are matched by name. Any day that already has a photo keeps the " +
                 "photo it has, and nothing already in the app is deleted.",
             confirmLabel = "Restore",
-            onConfirm = { viewModel.restoreBackup(context, uri) },
+            onConfirm = { viewModel.jobs.startRestore(uri) },
             onDismiss = { showRestoreWarning = null }
         )
     }
 
-    if (showMigrateConfirm) {
+    if (showCopyConfirm) {
         ConfirmDialog(
             title = "Copy photos to your gallery?",
             message = "Every photo in every project is copied to Pictures/DayOne, one folder per " +
                 "project. Photos already there are skipped, so this is safe to run again. The " +
                 "originals stay exactly where they are.",
             confirmLabel = "Copy",
-            onConfirm = { viewModel.migrateToGallery(context) },
-            onDismiss = { showMigrateConfirm = false }
+            onConfirm = { withSharedStorage { viewModel.jobs.copyAllToGallery() } },
+            onDismiss = { showCopyConfirm = false }
         )
     }
 }
@@ -437,23 +455,10 @@ private fun AppearanceSection(settings: AppSettings, viewModel: SettingsViewMode
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    accentPalette.forEach { argb ->
-                        val isSelected = settings.accentArgb == argb
-                        Box(
-                            modifier = Modifier
-                                .size(if (isSelected) 36.dp else 30.dp)
-                                .clip(CircleShape)
-                                .background(Color(argb))
-                                .border(
-                                    width = if (isSelected) 3.dp else 0.dp,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    shape = CircleShape
-                                )
-                                .clickable { viewModel.update { s -> s.copy(accentArgb = argb) } }
-                        )
-                    }
-                }
+                AccentPicker(
+                    selected = settings.accentArgb,
+                    onSelect = { argb -> viewModel.update { it.copy(accentArgb = argb) } }
+                )
             }
         }
     }
@@ -652,7 +657,8 @@ private fun RemindersSection(
     settings: AppSettings,
     viewModel: SettingsViewModel,
     context: Context,
-    onPickTime: () -> Unit
+    onPickTime: () -> Unit,
+    onPickUntil: () -> Unit
 ) {
     Text(
         "These are the starting values for projects you create from now on. Each project " +
@@ -678,15 +684,23 @@ private fun RemindersSection(
             Spacer(Modifier.height(12.dp))
             WeekdayPicker(
                 mask = settings.defaultActiveDaysMask,
-                onMaskChange = { mask -> viewModel.update { it.copy(defaultActiveDaysMask = mask) } }
+                onMaskChange = { mask ->
+                    // No days at all would quietly make every new project one that never asks.
+                    if (Weekdays.count(mask) > 0) viewModel.update { it.copy(defaultActiveDaysMask = mask) }
+                }
             )
         }
         ChoiceRow(
             title = "Ask again every",
-            options = listOf(15, 30, 45, 60, 120),
+            options = listOf(15, 30, 45, 60, 120, 180),
             selected = settings.defaultNagIntervalMinutes,
             label = { if (it >= 60) "${it / 60}h" else "$it min" },
             onSelect = { minutes -> viewModel.update { it.copy(defaultNagIntervalMinutes = minutes) } }
+        )
+        SettingRow(
+            title = "Stop asking at",
+            subtitle = formatMinuteOfDay(settings.defaultNagUntilMinuteOfDay),
+            onClick = onPickUntil
         )
     }
 
@@ -696,19 +710,23 @@ private fun RemindersSection(
             title = "Notification sound & vibration",
             subtitle = "Opens Android's notification settings for DayOne",
             icon = Icons.Default.Notifications,
-            onClick = { openNotificationSettings(context) }
+            onClick = { context.openNotificationSettings() }
         )
         SettingRow(
             title = "Battery restrictions",
             subtitle = "Set DayOne to Unrestricted so Android doesn't delay reminders",
             icon = Icons.Default.BatterySaver,
-            onClick = { openBatterySettings(context) }
+            onClick = { context.openAppSettings() }
         )
     }
 }
 
 @Composable
-private fun VideoSection(settings: AppSettings, viewModel: SettingsViewModel) {
+private fun VideoSection(
+    settings: AppSettings,
+    viewModel: SettingsViewModel,
+    withSharedStorage: (() -> Unit) -> Unit
+) {
     Text(
         "Defaults for the timelapse. You can change any of it on the export screen too.",
         style = MaterialTheme.typography.bodySmall,
@@ -750,7 +768,10 @@ private fun VideoSection(settings: AppSettings, viewModel: SettingsViewModel) {
             title = "Save videos to your gallery",
             subtitle = "Copies the finished video to Movies/DayOne",
             checked = settings.videoSaveToGallery
-        ) { value -> viewModel.update { it.copy(videoSaveToGallery = value) } }
+        ) { value ->
+            if (value) withSharedStorage { viewModel.update { it.copy(videoSaveToGallery = true) } }
+            else viewModel.update { it.copy(videoSaveToGallery = false) }
+        }
     }
 }
 
@@ -760,8 +781,9 @@ private fun PhotosSection(
     viewModel: SettingsViewModel,
     context: Context,
     storageLabel: String,
-    migration: MigrationState,
-    onMigrate: () -> Unit
+    galleryCopy: JobState,
+    withSharedStorage: (() -> Unit) -> Unit,
+    onCopyAll: () -> Unit
 ) {
     SettingsCard {
         SwitchRow(
@@ -770,32 +792,35 @@ private fun PhotosSection(
                 "so they show up in Gallery and survive uninstalling",
             checked = settings.saveCopyToGallery,
             icon = Icons.Default.PhotoLibrary
-        ) { value -> viewModel.update { it.copy(saveCopyToGallery = value) } }
+        ) { value ->
+            if (value) withSharedStorage { viewModel.update { it.copy(saveCopyToGallery = true) } }
+            else viewModel.update { it.copy(saveCopyToGallery = false) }
+        }
     }
 
     SectionHeader("Photos already in the app")
     SettingsCard {
         SettingRow(
             title = "Copy existing photos to your gallery",
-            subtitle = when (migration) {
-                is MigrationState.Running -> "Copying ${(migration.progress * 100).toInt()}%..."
-                is MigrationState.Done -> migration.summary
+            subtitle = when (galleryCopy) {
+                is JobState.Running -> "Copying ${(galleryCopy.progress * 100).toInt()}%..."
+                is JobState.Done -> galleryCopy.summary
                 else -> "Puts every photo already in the app into Pictures/DayOne. " +
                     "Photos taken before you turned the setting on, and anything you imported, " +
                     "are only inside the app until you do this."
             },
             icon = Icons.Default.Folder,
-            enabled = migration !is MigrationState.Running,
-            onClick = onMigrate,
+            enabled = galleryCopy !is JobState.Running,
+            onClick = onCopyAll,
             trailing = {
-                if (migration is MigrationState.Running) {
+                if (galleryCopy is JobState.Running) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                 }
             }
         )
-        if (migration is MigrationState.Running) {
+        if (galleryCopy is JobState.Running) {
             LinearProgressIndicator(
-                progress = { migration.progress },
+                progress = { galleryCopy.progress },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -817,38 +842,85 @@ private fun PhotosSection(
 }
 
 @Composable
-private fun BackupSection(busy: Boolean, onExport: () -> Unit, onRestore: () -> Unit) {
+private fun BackupSection(
+    backup: JobState,
+    restore: JobState,
+    lastBackup: String,
+    onExport: () -> Unit,
+    onRestore: () -> Unit
+) {
+    val busy = backup is JobState.Running || restore is JobState.Running
     Text(
         "A backup is a single .zip holding every project, photo, note and setting. It lives " +
-            "in Documents, outside the app, so it survives uninstalling the app or changing phone.",
+            "in Documents, outside the app, so it survives uninstalling the app. Copy it somewhere " +
+            "else as well if you are changing phone.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
     )
     SettingsCard {
-        SettingRow(
+        JobRow(
             title = "Back up everything now",
-            subtitle = "Saves to Documents/DayOne",
+            idle = "$lastBackup. Saves to Documents/DayOne.",
+            running = "Backing up",
             icon = Icons.Default.Backup,
+            state = backup,
             enabled = !busy,
-            onClick = onExport,
-            trailing = {
-                if (busy) CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-            }
+            onClick = onExport
         )
-        SettingRow(
+        JobRow(
             title = "Restore from a backup",
-            subtitle = "Fills in missing days and keeps the photos you already have",
+            idle = "Fills in missing days and keeps the photos you already have",
+            running = "Restoring",
             icon = Icons.Default.RestorePage,
+            state = restore,
             enabled = !busy,
             onClick = onRestore
         )
     }
+    if (busy) {
+        Text(
+            "You can leave this screen - it carries on in the background.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+        )
+    }
+}
+
+/** A row that starts a long job, then shows how far along it is and how it ended. */
+@Composable
+private fun JobRow(
+    title: String,
+    idle: String,
+    running: String,
+    icon: ImageVector,
+    state: JobState,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    SettingRow(
+        title = title,
+        subtitle = when (state) {
+            is JobState.Running -> "$running ${(state.progress * 100).toInt()}%..."
+            is JobState.Done -> state.summary
+            JobState.Idle -> idle
+        },
+        icon = icon,
+        enabled = enabled,
+        onClick = onClick,
+        trailing = {
+            if (state is JobState.Running) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+            }
+        }
+    )
 }
 
 @Composable
 private fun AboutSection(
-    context: Context,
+    settings: AppSettings,
+    viewModel: SettingsViewModel,
     onReplayIntro: () -> Unit,
     onOpenPrivacy: () -> Unit,
     onOpenTerms: () -> Unit,
@@ -857,8 +929,7 @@ private fun AboutSection(
     SettingsCard {
         SettingRow(
             title = "DayOne ${BuildConfig.VERSION_NAME}",
-            subtitle = "Works entirely offline. No accounts, no analytics, and no permission " +
-                "to use the internet at all."
+            subtitle = Legal.SUMMARY
         )
         SettingRow(
             title = "Show the intro again",
@@ -866,6 +937,27 @@ private fun AboutSection(
             icon = Icons.Default.Replay,
             onClick = onReplayIntro
         )
+    }
+
+    if (viewModel.updates.supported) {
+        val update by viewModel.updates.state.collectAsStateWithLifecycle()
+        SectionHeader("Updates")
+        SettingsCard {
+            SettingRow(
+                title = "Check for updates",
+                subtitle = update.describe(),
+                icon = Icons.Default.SystemUpdate,
+                onClick = { viewModel.updates.act(update) }
+            )
+            SwitchRow(
+                title = "Update automatically",
+                subtitle = "Looks for new versions on GitHub and downloads them on Wi-Fi. Once you've " +
+                    "allowed DayOne to install apps, Android 12 and later put them in overnight; " +
+                    "older versions ask you each time.",
+                checked = settings.autoUpdate,
+                onCheckedChange = { on -> viewModel.update { it.copy(autoUpdate = on) } }
+            )
+        }
     }
 
     SectionHeader("Legal")
@@ -898,168 +990,41 @@ private fun formatMinuteOfDay(minuteOfDay: Int): String {
     return "%02d:%02d".format(hour, minute)
 }
 
-private fun openNotificationSettings(context: Context) {
-    runCatching {
-        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS)
-                .putExtra(AndroidSettings.EXTRA_APP_PACKAGE, context.packageName)
-        } else {
-            Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(Uri.parse("package:${context.packageName}"))
-        }
-        context.startActivity(intent)
-    }
-}
-
-private fun openBatterySettings(context: Context) {
-    runCatching {
-        context.startActivity(
-            Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                .setData(Uri.parse("package:${context.packageName}"))
-        )
-    }
-}
-
 // ---------------------------------------------------------------------------- view model
-
-sealed interface MigrationState {
-    data object Idle : MigrationState
-    data class Running(val progress: Float) : MigrationState
-    data class Done(val summary: String) : MigrationState
-}
 
 class SettingsViewModel(app: Application) : AndroidViewModel(app) {
 
     private val settingsRepo get() = getApplication<DayOneApp>().settingsRepository
     private val repo get() = getApplication<DayOneApp>().repository
 
+    val jobs get() = getApplication<DayOneApp>().jobs
+    val updates get() = getApplication<DayOneApp>().updates
+
     val settings: StateFlow<AppSettings> get() = settingsRepo.settings
-
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
-
-    private val _messages = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val messages = _messages.asSharedFlow()
 
     private val _storageLabel = MutableStateFlow("Calculating...")
     val storageLabel: StateFlow<String> = _storageLabel.asStateFlow()
 
-    private val _migration = MutableStateFlow<MigrationState>(MigrationState.Idle)
-    val migration: StateFlow<MigrationState> = _migration.asStateFlow()
-
     init {
-        refreshStorage()
+        // Counted again after a restore, which is the one thing here that adds photos.
+        viewModelScope.launch {
+            jobs.restore.filter { it !is JobState.Running }.collect { refreshStorage() }
+        }
     }
 
-    private fun refreshStorage() {
-        viewModelScope.launch {
-            // Walking the photo directory is disk work, so it never runs during composition.
-            val bytes = withContext(Dispatchers.IO) {
-                runCatching { repo.rootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
-                    .getOrDefault(0L)
-            }
-            _storageLabel.value = "%.1f MB of photos and videos".format(bytes / 1_048_576f)
+    private suspend fun refreshStorage() {
+        // Walking the photo directory is disk work, so it never runs during composition.
+        val bytes = withContext(Dispatchers.IO) {
+            runCatching { repo.rootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() } }
+                .getOrDefault(0L)
         }
+        _storageLabel.value = "%.1f MB of photos and videos".format(bytes / 1_048_576f)
     }
 
     fun update(transform: (AppSettings) -> AppSettings) = settingsRepo.update(transform)
 
-    fun completeOnboarding() = settingsRepo.update {
-        it.copy(onboardingComplete = true, acceptedTermsVersion = Legal.TERMS_VERSION)
-    }
-
-    /**
-     * Copies every project's photos into the gallery. Photos already there are skipped, so
-     * running it twice costs time but never duplicates anything.
-     */
-    fun migrateToGallery(context: Context) {
-        if (_migration.value is MigrationState.Running) return
-        val appContext = context.applicationContext
-        _migration.value = MigrationState.Running(0f)
-
-        viewModelScope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val projects = repo.getAllProjects()
-                    var copied = 0
-                    var skipped = 0
-                    var failed = 0
-
-                    projects.forEachIndexed { index, project ->
-                        val files = repo.getEntries(project.id).map { File(it.filePath) }
-                        val outcome = GalleryMigrator.migrate(appContext, project, files) { inner ->
-                            val overall = (index + inner) / projects.size.coerceAtLeast(1)
-                            _migration.value = MigrationState.Running(overall.coerceIn(0f, 1f))
-                        }
-                        copied += outcome.copied
-                        skipped += outcome.alreadyThere
-                        failed += outcome.failed
-                    }
-                    Triple(copied, skipped, failed)
-                }
-            }
-
-            result.onSuccess { (copied, skipped, failed) ->
-                val summary = buildString {
-                    append(if (copied == 0) "Nothing new to copy" else "Copied $copied photo(s) to Pictures/DayOne")
-                    if (skipped > 0) append(" - $skipped already there")
-                    if (failed > 0) append(" - $failed could not be copied")
-                }
-                _migration.value = MigrationState.Done(summary)
-                _messages.tryEmit(summary)
-            }.onFailure { error ->
-                _migration.value = MigrationState.Idle
-                _messages.tryEmit("Copy to gallery failed: ${error.message}")
-            }
-        }
-    }
-
-    fun exportBackup(context: Context) {
-        if (_busy.value) return
-        _busy.value = true
-        viewModelScope.launch {
-            val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-            val name = "dayone-backup-$stamp.zip"
-            val staged = File(context.cacheDir, name)
-            val result = runCatching {
-                withContext(Dispatchers.IO) {
-                    val backup = BackupManager.export(repo, staged)
-                    val saved = MediaStoreSaver.saveDocument(context, staged, name, "application/zip")
-                    staged.delete()
-                    backup to saved
-                }
-            }
-            _busy.value = false
-
-            result.onSuccess { (backup, saved) ->
-                _messages.tryEmit(
-                    if (saved == null) "Backup could not be saved to shared storage"
-                    else "Backed up ${backup.photos} photo(s) to ${saved.displayPath}"
-                )
-            }.onFailure { error ->
-                _messages.tryEmit("Backup failed: ${error.message}")
-            }
-        }
-    }
-
-    fun restoreBackup(context: Context, uri: Uri) {
-        if (_busy.value) return
-        _busy.value = true
-        viewModelScope.launch {
-            val result = runCatching {
-                withContext(Dispatchers.IO) { BackupManager.restore(context, repo, uri) }
-            }
-            _busy.value = false
-
-            refreshStorage()
-            result.onSuccess { restore ->
-                _messages.tryEmit(
-                    restore.error
-                        ?: "Restored ${restore.photosAdded} photo(s) into ${restore.projectsCreated + restore.projectsMerged} project(s)"
-                )
-            }.onFailure { error ->
-                _messages.tryEmit("Restore failed: ${error.message}")
-            }
-        }
+    fun completeOnboarding() {
+        settingsRepo.update { it.copy(onboardingComplete = true, acceptedTermsVersion = Legal.TERMS_VERSION) }
+        updates.onResume()
     }
 }

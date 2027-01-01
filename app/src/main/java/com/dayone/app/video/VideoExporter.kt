@@ -1,7 +1,6 @@
 package com.dayone.app.video
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -14,12 +13,12 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.dayone.app.camera.PhotoDecoder
+import com.dayone.app.data.Birthdays
 import com.dayone.app.data.db.PhotoEntry
 import com.dayone.app.data.db.Project
 import java.io.File
 import java.time.LocalDate
-import java.time.Period
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.max
 import kotlin.math.min
@@ -62,6 +61,8 @@ class VideoExporter(
     private var muxerTrackIndex = -1
 
     /**
+     * @param dayNumbers entry id to its "Day N" within the whole project. Without it days are
+     *   counted in playing order, which is wrong for a reversed or favourites-only video.
      * @param isCancelled polled once per frame; a true reading throws ExportCancelledException
      * @return the finished file, or null when there was nothing to encode
      */
@@ -70,6 +71,7 @@ class VideoExporter(
         entries: List<PhotoEntry>,
         options: OverlayOptions,
         outFile: File,
+        dayNumbers: Map<Long, Int> = emptyMap(),
         isCancelled: () -> Boolean = { false },
         onProgress: (Float) -> Unit = {}
     ): File? {
@@ -114,12 +116,15 @@ class VideoExporter(
             muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            val birthDate = project.birthDateMillis?.let {
-                java.time.Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
-            }
+            val birthDate = project.birthDateMillis?.let { Birthdays.toDate(it) }
+            fun compose(index: Int) = composeFrame(
+                project, entries, index, dayNumbers[entries[index].id] ?: (index + 1),
+                options, dimension, birthDate
+            )
 
             var frameIndex = 0L
-            composedCurrent = composeFrame(project, entries, 0, options, dimension, birthDate)
+            var onTexture: Bitmap? = null
+            composedCurrent = compose(0)
 
             entries.indices.forEach { photoIndex ->
                 if (isCancelled()) throw ExportCancelledException()
@@ -127,7 +132,7 @@ class VideoExporter(
                 val isLast = photoIndex == entries.lastIndex
                 if (!isLast && fadeFrames > 0) {
                     composedNext?.recycle()
-                    composedNext = composeFrame(project, entries, photoIndex + 1, options, dimension, birthDate)
+                    composedNext = compose(photoIndex + 1)
                 }
 
                 for (frame in 0 until framesPerPhoto) {
@@ -146,7 +151,9 @@ class VideoExporter(
                         composedCurrent!!
                     }
 
-                    renderer.draw(toDraw, dimension, dimension)
+                    // A held photo is the same picture for many frames; upload it once.
+                    renderer.draw(toDraw, dimension, dimension, reuseTexture = toDraw === onTexture)
+                    onTexture = toDraw.takeIf { it !== blendScratch }
                     inputSurface.setPresentationTime(frameIndex * 1_000_000_000L / fps)
                     inputSurface.swapBuffers()
 
@@ -159,13 +166,19 @@ class VideoExporter(
                 if (!isLast) {
                     composedCurrent?.recycle()
                     composedCurrent = if (fadeFrames > 0) composedNext
-                    else composeFrame(project, entries, photoIndex + 1, options, dimension, birthDate)
+                    else compose(photoIndex + 1)
                     composedNext = null
                 }
             }
 
             encoder.signalEndOfInputStream()
             drainEncoder(encoder, muxer, bufferInfo, endOfStream = true)
+
+            // Writing the index is the last thing stop() does, and the first to fail on a
+            // full disk. Skipping over that would announce a video that can't be opened.
+            check(muxerStarted) { "The video encoder produced no output" }
+            muxerStarted = false
+            muxer.stop()
             return outFile
         } finally {
             composedCurrent?.recycle()
@@ -192,11 +205,13 @@ class VideoExporter(
         bufferInfo: MediaCodec.BufferInfo,
         endOfStream: Boolean
     ) {
+        val deadline = System.nanoTime() + STALL_NANOS
         while (true) {
             val outIndex = encoder.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
             when {
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                    if (!endOfStream) return else continue
+                    if (!endOfStream) return
+                    check(System.nanoTime() < deadline) { "The video encoder stopped responding" }
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     check(!muxerStarted) { "Encoder changed format twice" }
@@ -239,6 +254,7 @@ class VideoExporter(
         project: Project,
         entries: List<PhotoEntry>,
         index: Int,
+        dayNumber: Int,
         options: OverlayOptions,
         dimension: Int,
         birthDate: LocalDate?
@@ -248,7 +264,7 @@ class VideoExporter(
         val canvas = Canvas(out)
         canvas.drawColor(Color.BLACK)
 
-        decodeFitted(File(entry.filePath), dimension)?.let { photo ->
+        PhotoDecoder.decodeUpright(File(entry.filePath), minSide = dimension)?.let { photo ->
             // Centre-crop to a square so mixed aspect ratios (imported photos) still fill.
             val scale = max(dimension.toFloat() / photo.width, dimension.toFloat() / photo.height)
             val drawWidth = photo.width * scale
@@ -264,25 +280,8 @@ class VideoExporter(
             photo.recycle()
         }
 
-        drawOverlay(canvas, dimension, project, entry, index, entries.size, options, birthDate)
+        drawOverlay(canvas, dimension, project, entry, index, dayNumber, entries.size, options, birthDate)
         return out
-    }
-
-    private fun decodeFitted(file: File, target: Int): Bitmap? {
-        if (!file.exists()) return null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        var sample = 1
-        while (bounds.outWidth / (sample * 2) >= target && bounds.outHeight / (sample * 2) >= target) {
-            sample *= 2
-        }
-        return BitmapFactory.decodeFile(
-            file.absolutePath,
-            BitmapFactory.Options().apply {
-                inSampleSize = sample
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-        )
     }
 
     private fun drawOverlay(
@@ -291,6 +290,7 @@ class VideoExporter(
         project: Project,
         entry: PhotoEntry,
         index: Int,
+        dayNumber: Int,
         total: Int,
         options: OverlayOptions,
         birthDate: LocalDate?
@@ -299,11 +299,11 @@ class VideoExporter(
 
         val lines = mutableListOf<String>()
         if (options.showProjectName) lines.add(project.name)
-        if (options.showDayNumber) lines.add("Day ${index + 1}")
+        if (options.showDayNumber) lines.add("Day $dayNumber")
         if (options.showDate) lines.add(date.format(DATE_FORMAT))
 
         val secondary = mutableListOf<String>()
-        if (options.showAge && birthDate != null) secondary.add("Age ${Period.between(birthDate, date).years}")
+        if (options.showAge && birthDate != null) Birthdays.ageLabel(birthDate, date)?.let { secondary.add(it) }
         if (options.showYear) secondary.add(date.year.toString())
         if (secondary.isNotEmpty()) lines.add(secondary.joinToString("   •   "))
 
@@ -375,6 +375,7 @@ class VideoExporter(
 
     private companion object {
         const val TIMEOUT_US = 10_000L
+        const val STALL_NANOS = 30_000_000_000L
         val DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("d MMM yyyy")
     }
 }

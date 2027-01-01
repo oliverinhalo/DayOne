@@ -58,7 +58,8 @@ class BitmapRenderer {
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
     }
 
-    fun draw(bitmap: Bitmap, width: Int, height: Int) {
+    /** @param reuseTexture true when [bitmap] is what was drawn last time, unchanged */
+    fun draw(bitmap: Bitmap, width: Int, height: Int, reuseTexture: Boolean = false) {
         GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
@@ -68,7 +69,9 @@ class BitmapRenderer {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
 
         // Re-allocating the texture only when the size changes keeps per-frame cost down.
-        if (bitmap.width == uploadedWidth && bitmap.height == uploadedHeight) {
+        if (reuseTexture) {
+            // Nothing to send.
+        } else if (bitmap.width == uploadedWidth && bitmap.height == uploadedHeight) {
             GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, 0, 0, bitmap)
         } else {
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)

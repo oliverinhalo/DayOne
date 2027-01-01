@@ -9,8 +9,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -27,18 +27,24 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -53,14 +59,15 @@ import com.dayone.app.ui.components.SectionHeader
 import com.dayone.app.ui.components.SettingsCard
 import com.dayone.app.ui.components.SliderRow
 import com.dayone.app.ui.components.SwitchRow
+import com.dayone.app.ui.components.rememberSharedStorageAction
 import com.dayone.app.video.ExportManager
 import com.dayone.app.video.OverlayOptions
+import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlin.math.max
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,17 +92,30 @@ fun VideoExportScreen(
         ExportManager.State.Idle -> ExportManager.State.Idle
     }
 
-    var showDayNumber by remember { mutableStateOf(true) }
-    var showDate by remember { mutableStateOf(true) }
-    var showAge by remember { mutableStateOf(false) }
-    var showYear by remember { mutableStateOf(false) }
-    var showNote by remember { mutableStateOf(false) }
-    var showProjectName by remember { mutableStateOf(false) }
-    var showProgressBar by remember { mutableStateOf(true) }
-    var favouritesOnly by remember { mutableStateOf(false) }
+    val hasBirthday = project?.birthDateMillis != null
+    val overlays = OverlayOptions(
+        showDayNumber = settings.videoShowDayNumber,
+        showDate = settings.videoShowDate,
+        showAge = settings.videoShowAge && hasBirthday,
+        showYear = settings.videoShowYear,
+        showNote = settings.videoShowNote,
+        showProjectName = settings.videoShowProjectName,
+        showProgressBar = settings.videoShowProgressBar
+    )
+    val busyElsewhere = globalExportState.let { it is ExportManager.State.Running && it.projectId != projectId }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val withSharedStorage = rememberSharedStorageAction(
+        onDenied = { scope.launch { snackbarHostState.showSnackbar("DayOne needs the storage permission to do that") } }
+    )
+    var favouritesOnly by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(project?.birthDateMillis) {
-        showAge = project?.birthDateMillis != null
+    // Encoding stops if the phone sleeps, so hold the screen on while this is being watched.
+    val view = LocalView.current
+    val encoding = exportState is ExportManager.State.Running
+    DisposableEffect(encoding) {
+        view.keepScreenOn = encoding
+        onDispose { view.keepScreenOn = false }
     }
 
     val selected = remember(entries, favouritesOnly) {
@@ -117,7 +137,8 @@ fun VideoExportScreen(
                     }
                 }
             )
-        }
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
         Column(
             modifier = Modifier
@@ -127,8 +148,12 @@ fun VideoExportScreen(
                 .padding(horizontal = 16.dp)
         ) {
             Text(
-                "${selected.size} photo(s) will be stitched into a timelapse - about ${estimatedSeconds}s " +
-                    "at ${settings.videoResolution}p, ${settings.videoFps}fps.",
+                when (selected.size) {
+                    0 -> if (favouritesOnly) "No favourites yet - star some days in the timeline first." else "No photos yet."
+                    1 -> "Just the one photo so far - a timelapse gets going with a few more days."
+                    else -> "${selected.size} photos will be stitched into a timelapse - about " +
+                        "${durationLabel(estimatedSeconds)} at ${settings.videoResolution}p, ${settings.videoFps}fps."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp)
@@ -136,18 +161,30 @@ fun VideoExportScreen(
 
             SectionHeader("Burned-in overlays")
             SettingsCard {
-                SwitchRow("Day number", checked = showDayNumber) { showDayNumber = it }
-                SwitchRow("Date", checked = showDate) { showDate = it }
+                SwitchRow("Day number", checked = settings.videoShowDayNumber) { on ->
+                    viewModel.updateSettings { it.copy(videoShowDayNumber = on) }
+                }
+                SwitchRow("Date", checked = settings.videoShowDate) { on ->
+                    viewModel.updateSettings { it.copy(videoShowDate = on) }
+                }
                 SwitchRow(
                     title = "Age",
-                    subtitle = if (project?.birthDateMillis == null) "Set a birthday in project settings first" else null,
-                    checked = showAge && project?.birthDateMillis != null,
-                    enabled = project?.birthDateMillis != null
-                ) { showAge = it }
-                SwitchRow("Year", checked = showYear) { showYear = it }
-                SwitchRow("Day notes", checked = showNote) { showNote = it }
-                SwitchRow("Project name", checked = showProjectName) { showProjectName = it }
-                SwitchRow("Progress bar", checked = showProgressBar) { showProgressBar = it }
+                    subtitle = if (hasBirthday) null else "Set a birthday in project settings first",
+                    checked = overlays.showAge,
+                    enabled = hasBirthday
+                ) { on -> viewModel.updateSettings { it.copy(videoShowAge = on) } }
+                SwitchRow("Year", checked = settings.videoShowYear) { on ->
+                    viewModel.updateSettings { it.copy(videoShowYear = on) }
+                }
+                SwitchRow("Day notes", checked = settings.videoShowNote) { on ->
+                    viewModel.updateSettings { it.copy(videoShowNote = on) }
+                }
+                SwitchRow("Project name", checked = settings.videoShowProjectName) { on ->
+                    viewModel.updateSettings { it.copy(videoShowProjectName = on) }
+                }
+                SwitchRow("Progress bar", checked = settings.videoShowProgressBar) { on ->
+                    viewModel.updateSettings { it.copy(videoShowProgressBar = on) }
+                }
             }
 
             SectionHeader("Video")
@@ -178,7 +215,6 @@ fun VideoExportScreen(
                     valueLabel = paceLabel(settings.videoMillisPerPhoto),
                     value = settings.videoMillisPerPhoto.toFloat(),
                     range = 30f..1000f,
-                    steps = 96,
                     onValueChange = { value ->
                         // Snap to 10ms so the label doesn't jitter between neighbouring frames.
                         val ms = (value / 10f).roundToInt() * 10
@@ -199,7 +235,10 @@ fun VideoExportScreen(
                     title = "Save to Gallery",
                     subtitle = "Copies the finished video to Movies/DayOne so it shows up in your gallery and files",
                     checked = settings.videoSaveToGallery
-                ) { value -> viewModel.updateSettings { it.copy(videoSaveToGallery = value) } }
+                ) { value ->
+                    if (value) withSharedStorage { viewModel.updateSettings { it.copy(videoSaveToGallery = true) } }
+                    else viewModel.updateSettings { it.copy(videoSaveToGallery = false) }
+                }
                 SwitchRow(
                     title = "Favourites only",
                     subtitle = "Only include days you starred in the timeline",
@@ -208,6 +247,12 @@ fun VideoExportScreen(
             }
 
             Spacer(Modifier.height(24.dp))
+
+            val export = {
+                val start = { viewModel.export(selected, overlays) }
+                // Only Android 8 and 9 have a permission to ask for, and only to fill Movies.
+                if (settings.videoSaveToGallery) withSharedStorage(start) else start()
+            }
 
             when (val state = exportState) {
                 is ExportManager.State.Running -> {
@@ -302,25 +347,17 @@ fun VideoExportScreen(
                         color = MaterialTheme.colorScheme.error
                     )
                     Spacer(Modifier.height(12.dp))
-                    ExportButton(enabled = selected.isNotEmpty()) {
-                        startExport(
-                            viewModel, project, selected, settings,
-                            OverlayOptions(
-                                showDayNumber, showDate, showAge && project?.birthDateMillis != null,
-                                showYear, showNote, showProjectName, showProgressBar
-                            )
-                        )
-                    }
+                    ExportButton(enabled = selected.isNotEmpty() && !busyElsewhere, onClick = export)
                 }
 
                 else -> {
-                    ExportButton(enabled = selected.isNotEmpty()) {
-                        startExport(
-                            viewModel, project, selected, settings,
-                            OverlayOptions(
-                                showDayNumber, showDate, showAge && project?.birthDateMillis != null,
-                                showYear, showNote, showProjectName, showProgressBar
-                            )
+                    ExportButton(enabled = selected.isNotEmpty() && !busyElsewhere, onClick = export)
+                    if (busyElsewhere) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            "Another project's video is still being made. This one can start once that finishes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     if (exportState is ExportManager.State.Cancelled) {
@@ -364,16 +401,8 @@ private fun ExportButton(enabled: Boolean, onClick: () -> Unit) {
     }
 }
 
-private fun startExport(
-    viewModel: VideoExportViewModel,
-    project: Project?,
-    entries: List<PhotoEntry>,
-    settings: AppSettings,
-    options: OverlayOptions
-) {
-    if (project == null || entries.isEmpty()) return
-    viewModel.export(project, entries, options, settings)
-}
+private fun durationLabel(seconds: Int): String =
+    if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"
 
 class VideoExportViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -401,12 +430,10 @@ class VideoExportViewModel(app: Application) : AndroidViewModel(app) {
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) = settingsRepo.update(transform)
 
-    fun export(
-        project: Project,
-        entries: List<PhotoEntry>,
-        options: OverlayOptions,
-        settings: AppSettings
-    ) {
-        ExportManager.start(getApplication(), project, entries, options, settings)
+    fun export(chosen: List<PhotoEntry>, options: OverlayOptions) {
+        val project = _project.value ?: return
+        // Counted over every photo, so leaving some out doesn't renumber the rest.
+        val dayNumbers = _entries.value.withIndex().associate { (index, entry) -> entry.id to index + 1 }
+        ExportManager.start(getApplication(), project, chosen, options, settings.value, dayNumbers)
     }
 }

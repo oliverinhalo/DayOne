@@ -4,7 +4,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import com.dayone.app.DayOneApp
-import com.dayone.app.data.StreakCalculator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -36,12 +35,12 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 }
 
                 if (!project.reminderEnabled || project.archived) return@launch
+                if (kind == ReminderScheduler.KIND_NAG && !project.nagEnabled) return@launch
 
                 val today = LocalDate.now()
-                if (!StreakCalculator.isActive(today, project.activeDaysMask)) return@launch
-                if (app.settingsRepository.isSkipped(projectId, today.toEpochDay())) return@launch
-                if (app.repository.getEntryForDate(projectId, today) != null) {
-                    // Already shot today - nothing to nag about.
+                val forDay = intent.getLongExtra(ReminderScheduler.EXTRA_FOR_DAY, today.toEpochDay())
+                if (forDay != today.toEpochDay() || !ReminderScheduler.isOutstanding(context, project, today)) {
+                    // Shot, skipped or not scheduled - nothing to nag about.
                     ReminderNotifier.cancel(context, projectId)
                     return@launch
                 }

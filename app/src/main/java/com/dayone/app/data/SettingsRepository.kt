@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -114,6 +115,19 @@ data class AppSettings(
     val videoCrossfade: Boolean = true,
     val videoNewestFirst: Boolean = false,
     val videoSaveToGallery: Boolean = true,
+    val videoShowDayNumber: Boolean = true,
+    val videoShowDate: Boolean = true,
+    val videoShowAge: Boolean = true,
+    val videoShowYear: Boolean = false,
+    val videoShowNote: Boolean = false,
+    val videoShowProjectName: Boolean = false,
+    val videoShowProgressBar: Boolean = true,
+
+    /** Look for, download and where possible install new versions from GitHub. */
+    val autoUpdate: Boolean = true,
+
+    /** When a backup last finished, epoch millis; 0 = never. */
+    val lastBackupMillis: Long = 0L,
 
     // First-run state
     /** Version of the terms the user accepted; 0 = never accepted. */
@@ -131,8 +145,11 @@ class SettingsRepository(context: Context) {
 
     val current: AppSettings get() = _settings.value
 
+    // Called from the UI and from background work, so the read-change-write is one step.
+    @Synchronized
     fun update(transform: (AppSettings) -> AppSettings) {
         val next = transform(_settings.value)
+        if (next == _settings.value) return
         write(next)
         _settings.value = next
     }
@@ -149,17 +166,42 @@ class SettingsRepository(context: Context) {
         }.apply()
     }
 
+    /**
+     * Whether a photo that isn't face-centred keeps exactly the square outlined on screen.
+     * Projects from 2.3 and earlier saved a wider area; switching them over unasked would
+     * make new photos jump in scale next to the old ones, so absent means "as before".
+     */
+    fun savesExactFrame(projectId: Long): Boolean = prefs.getBoolean("exact_frame_$projectId", false)
+
+    fun setSavesExactFrame(projectId: Long, exact: Boolean) {
+        prefs.edit().putBoolean("exact_frame_$projectId", exact).apply()
+    }
+
     /** Days the user explicitly chose to skip - no nagging, and the streak survives. */
     fun isSkipped(projectId: Long, epochDay: Long): Boolean =
         prefs.getStringSet(KEY_SKIPPED, emptySet())!!.contains("$projectId:$epochDay")
 
-    fun setSkipped(projectId: Long, epochDay: Long, skipped: Boolean) {
+    fun setSkipped(projectId: Long, epochDay: Long, skipped: Boolean) =
+        setSkipped(projectId, listOf(epochDay), skipped)
+
+    @Synchronized
+    fun setSkipped(projectId: Long, epochDays: Collection<Long>, skipped: Boolean) {
+        if (epochDays.isEmpty()) return
         val set = prefs.getStringSet(KEY_SKIPPED, emptySet())!!.toMutableSet()
-        val token = "$projectId:$epochDay"
-        if (skipped) set.add(token) else set.remove(token)
-        // Keep this from growing forever - only the last ~400 skips matter.
-        val trimmed = if (set.size > 400) set.toList().takeLast(400).toSet() else set
-        prefs.edit().putStringSet(KEY_SKIPPED, trimmed).apply()
+        val tokens = epochDays.map { "$projectId:$it" }
+        if (skipped) set.addAll(tokens) else set.removeAll(tokens.toSet())
+        prefs.edit().putStringSet(KEY_SKIPPED, set).apply()
+    }
+
+    /** Drops everything remembered about a project that has been deleted. */
+    @Synchronized
+    fun forgetProject(projectId: Long) {
+        val skipped = prefs.getStringSet(KEY_SKIPPED, emptySet())!!
+        prefs.edit()
+            .putStringSet(KEY_SKIPPED, skipped.filterNot { it.startsWith("$projectId:") }.toSet())
+            .remove("pinned_ref_$projectId")
+            .remove("exact_frame_$projectId")
+            .apply()
     }
 
     fun skippedDays(projectId: Long): Set<Long> =
@@ -172,6 +214,41 @@ class SettingsRepository(context: Context) {
 
     /** Remembered so the same lens is used next time this project is opened. */
     fun setUseFrontCamera(front: Boolean) = update { it.copy(useFrontCamera = front) }
+
+    // ---- backup --------------------------------------------------------------------
+
+    /** The app-wide preferences as JSON, for a backup file. */
+    fun exportJson(): JSONObject = JSONObject().apply {
+        prefs.all.forEach { (key, value) ->
+            if (key in PORTABLE_KEYS) when (value) {
+                // Floats go out as their shortest text, so 0.45 doesn't become 0.449999988.
+                is Float -> put(key, value.toString().toDouble())
+                is Boolean, is Int, is String -> put(key, value)
+            }
+        }
+    }
+
+    /**
+     * Applies preferences from a backup. Each value has to match the type this version
+     * stores under that name; anything else, including names it doesn't know, is ignored.
+     */
+    @Synchronized
+    fun importJson(json: JSONObject) {
+        write(_settings.value)      // so every key exists and its type can be checked
+        val types = prefs.all
+        prefs.edit().apply {
+            PORTABLE_KEYS.filter { json.has(it) }.forEach { key ->
+                val value = json.get(key)
+                when (types[key]) {
+                    is Boolean -> if (value is Boolean) putBoolean(key, value)
+                    is Int -> if (value is Number) putInt(key, value.toInt())
+                    is Float -> if (value is Number) putFloat(key, value.toFloat())
+                    is String -> if (value is String) putString(key, value)
+                }
+            }
+        }.apply()
+        _settings.value = read()
+    }
 
     // ---- persistence ---------------------------------------------------------------
 
@@ -211,12 +288,21 @@ class SettingsRepository(context: Context) {
             defaultActiveDaysMask = prefs.getInt(K_DEF_DAYS, d.defaultActiveDaysMask),
             defaultNagIntervalMinutes = prefs.getInt(K_DEF_NAG, d.defaultNagIntervalMinutes),
             defaultNagUntilMinuteOfDay = prefs.getInt(K_DEF_NAG_UNTIL, d.defaultNagUntilMinuteOfDay),
-            videoResolution = prefs.getInt(K_VID_RES, d.videoResolution),
-            videoFps = prefs.getInt(K_VID_FPS, d.videoFps),
-            videoMillisPerPhoto = prefs.getInt(K_VID_MS, d.videoMillisPerPhoto),
+            videoResolution = prefs.getInt(K_VID_RES, d.videoResolution).coerceIn(240, 2160),
+            videoFps = prefs.getInt(K_VID_FPS, d.videoFps).coerceIn(10, 60),
+            videoMillisPerPhoto = prefs.getInt(K_VID_MS, d.videoMillisPerPhoto).coerceIn(20, 10_000),
             videoCrossfade = prefs.getBoolean(K_VID_FADE, d.videoCrossfade),
             videoNewestFirst = prefs.getBoolean(K_VID_REVERSE, d.videoNewestFirst),
             videoSaveToGallery = prefs.getBoolean(K_VID_GALLERY, d.videoSaveToGallery),
+            videoShowDayNumber = prefs.getBoolean(K_VID_SHOW_DAY, d.videoShowDayNumber),
+            videoShowDate = prefs.getBoolean(K_VID_SHOW_DATE, d.videoShowDate),
+            videoShowAge = prefs.getBoolean(K_VID_SHOW_AGE, d.videoShowAge),
+            videoShowYear = prefs.getBoolean(K_VID_SHOW_YEAR, d.videoShowYear),
+            videoShowNote = prefs.getBoolean(K_VID_SHOW_NOTE, d.videoShowNote),
+            videoShowProjectName = prefs.getBoolean(K_VID_SHOW_NAME, d.videoShowProjectName),
+            videoShowProgressBar = prefs.getBoolean(K_VID_SHOW_BAR, d.videoShowProgressBar),
+            autoUpdate = prefs.getBoolean(K_AUTO_UPDATE, d.autoUpdate),
+            lastBackupMillis = prefs.getLong(K_LAST_BACKUP, d.lastBackupMillis),
             acceptedTermsVersion = prefs.getInt(K_TERMS, d.acceptedTermsVersion),
             onboardingComplete = prefs.getBoolean(K_ONBOARDED, d.onboardingComplete)
         )
@@ -263,6 +349,15 @@ class SettingsRepository(context: Context) {
             .putBoolean(K_VID_FADE, s.videoCrossfade)
             .putBoolean(K_VID_REVERSE, s.videoNewestFirst)
             .putBoolean(K_VID_GALLERY, s.videoSaveToGallery)
+            .putBoolean(K_VID_SHOW_DAY, s.videoShowDayNumber)
+            .putBoolean(K_VID_SHOW_DATE, s.videoShowDate)
+            .putBoolean(K_VID_SHOW_AGE, s.videoShowAge)
+            .putBoolean(K_VID_SHOW_YEAR, s.videoShowYear)
+            .putBoolean(K_VID_SHOW_NOTE, s.videoShowNote)
+            .putBoolean(K_VID_SHOW_NAME, s.videoShowProjectName)
+            .putBoolean(K_VID_SHOW_BAR, s.videoShowProgressBar)
+            .putBoolean(K_AUTO_UPDATE, s.autoUpdate)
+            .putLong(K_LAST_BACKUP, s.lastBackupMillis)
             .putInt(K_TERMS, s.acceptedTermsVersion)
             .putBoolean(K_ONBOARDED, s.onboardingComplete)
             .apply()
@@ -318,5 +413,30 @@ class SettingsRepository(context: Context) {
         private const val K_ONBOARDED = "onboarding_complete"
         private const val K_VID_REVERSE = "video_newest_first"
         private const val K_VID_GALLERY = "video_save_gallery"
+        private const val K_VID_SHOW_DAY = "video_show_day"
+        private const val K_VID_SHOW_DATE = "video_show_date"
+        private const val K_VID_SHOW_AGE = "video_show_age"
+        private const val K_VID_SHOW_YEAR = "video_show_year"
+        private const val K_VID_SHOW_NOTE = "video_show_note"
+        private const val K_VID_SHOW_NAME = "video_show_name"
+        private const val K_VID_SHOW_BAR = "video_show_bar"
+        private const val K_AUTO_UPDATE = "auto_update"
+        private const val K_LAST_BACKUP = "last_backup_millis"
+
+        // What travels in a backup. Left out on purpose: terms acceptance and first-run
+        // state belong to this install, and per-project keys are stored with the project
+        // because its id is different after a restore.
+        private val PORTABLE_KEYS = setOf(
+            K_THEME, K_DYNAMIC, K_AMOLED, K_ACCENT,
+            K_GHOST_MODE, K_GHOST_ALPHA, K_GHOST_REF, K_GHOST_FLIP, K_GHOST_SCALE,
+            K_GHOST_DX, K_GHOST_DY, K_GHOST_LOCK,
+            K_GHOST_SAVED_SCALE, K_GHOST_SAVED_DX, K_GHOST_SAVED_DY, K_GHOST_SAVED_SET,
+            K_GRID, K_FACE_GUIDE, K_FACE_GUIDE_SCALE, K_FACE_LIGHT, K_FACE_LIGHT_LEVEL, K_FRAME_BOX,
+            K_COUNTDOWN, K_REVIEW, K_KEEP_ON, K_MIRROR, K_HAPTICS, K_FRONT, K_GALLERY,
+            K_DEF_REMIND, K_DEF_DAYS, K_DEF_NAG, K_DEF_NAG_UNTIL,
+            K_VID_RES, K_VID_FPS, K_VID_MS, K_VID_FADE, K_VID_REVERSE, K_VID_GALLERY,
+            K_VID_SHOW_DAY, K_VID_SHOW_DATE, K_VID_SHOW_AGE, K_VID_SHOW_YEAR,
+            K_VID_SHOW_NOTE, K_VID_SHOW_NAME, K_VID_SHOW_BAR, K_AUTO_UPDATE
+        )
     }
 }
